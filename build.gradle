@@ -1676,6 +1676,13 @@ project(':group-coordinator') {
     enabled = false
   }
 
+  test {
+    // The streams group simulation tests read their parameters from the streams.sim.* properties.
+    project.properties.findAll { it.key.startsWith("streams.sim.") }.each { name, value ->
+      systemProperty(name, value)
+    }
+  }
+
   checkstyle {
     configProperties = checkstyleConfigProperties("import-control-group-coordinator.xml")
   }

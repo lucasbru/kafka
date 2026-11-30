@@ -287,6 +287,8 @@
               files="(RecordHelpersTest|GroupCoordinatorRecordHelpers|GroupMetadataManager|GroupCoordinatorService|GroupMetadataManagerTest|OffsetMetadataManagerTest|GroupCoordinatorServiceTest|GroupCoordinatorServiceTopologyDescriptionTest|GroupCoordinatorShardTest|GroupCoordinatorRecordSerde|StreamsGroupTest).java"/>
     <suppress checks="JavaNCSS"
               files="(GroupMetadataManager|GroupMetadataManagerTest).java"/>
+    <suppress checks="(ClassDataAbstractionCoupling|ClassFanOutComplexity|CyclomaticComplexity|NPathComplexity|JavaNCSS)"
+              files="(StreamsGroupSimulation|StreamsSimCoordinator|SimNativeStreamsMember).java"/>
 
     <!-- coordinator-common -->
     <suppress checks="JavaNCSS"

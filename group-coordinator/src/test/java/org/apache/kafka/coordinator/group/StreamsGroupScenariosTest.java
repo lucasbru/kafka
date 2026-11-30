@@ -1,0 +1,88 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.kafka.coordinator.group;
+
+import org.apache.kafka.common.protocol.ApiKeys;
+
+import org.apache.logging.log4j.Level;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+/**
+ * Scripted scenarios of the streams group simulation that place faults at specific points.
+ */
+public class StreamsGroupScenariosTest {
+
+    @BeforeAll
+    public static void setUpLogging() {
+        StreamsGroupSimulation.setLogLevel(Level.OFF);
+    }
+
+    @AfterAll
+    public static void resetLogging() {
+        StreamsGroupSimulation.resetLogLevel();
+    }
+
+    /**
+     * The coordinator moves while an instance restarts in a rolling bounce, and the new leader drops the batches that
+     * were not committed yet. The group converges after the bounce.
+     */
+    @Test
+    public void testRollingBounceWithFailover() {
+        StreamsGroupSimulation.Params params = StreamsGroupSimulation.Params.scripted(4);
+        params.numStandbyReplicas = 1;
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(params);
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.startInstance(1);
+        sim.startInstance(2);
+        sim.at(10_000, "bounce instance 0", () -> sim.bounceInstance(0, false, 500));
+        sim.at(20_000, "bounce instance 1", () -> sim.bounceInstance(1, false, 500));
+        sim.at(20_600, "failover", () -> sim.failover(1, 1000, false));
+        sim.at(30_000, "bounce instance 2", () -> sim.bounceInstance(2, false, 500));
+        sim.runUntil(90_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
+
+    /**
+     * A static member crashes and its instance restarts after the session timeout, while the response to the first
+     * heartbeat of the new incarnation is lost. The new member takes over the tasks of the instance.
+     */
+    @Test
+    public void testStaticMemberRestartsAfterCrashWithLostResponse() {
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(StreamsGroupSimulation.Params.scripted(2));
+        sim.addInstance(true);
+        sim.addInstance(true);
+        sim.startInstance(0);
+        sim.startInstance(1);
+        sim.at(10_000, "crash instance 1", () -> {
+            sim.loseResponse(1, ApiKeys.STREAMS_GROUP_HEARTBEAT, request -> true);
+            sim.bounceInstance(1, true, 0);
+        });
+        sim.runUntil(60_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
+}
