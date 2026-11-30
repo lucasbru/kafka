@@ -17,12 +17,12 @@
 package org.apache.kafka.coordinator.group;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.message.CreateTopicsRequestData.CreatableTopic;
 import org.apache.kafka.common.message.StreamsGroupHeartbeatRequestData;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
-import org.apache.kafka.coordinator.common.runtime.MetadataImageBuilder;
 import org.apache.kafka.coordinator.group.SimStreamsMember.TaskId;
 import org.apache.kafka.coordinator.group.streams.AssignmentRefinerImpl;
 import org.apache.kafka.coordinator.group.streams.MemberState;
@@ -50,6 +50,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
@@ -64,9 +65,16 @@ import java.util.function.Predicate;
  * is the real shard ({@link StreamsSimCoordinator}). The simulation owns the clock, the network, the workload and
  * the faults, and checks invariants after every step.
  * <p>
+ * The application runs one of a few topology shapes ({@link SimTopology}) on topics that the simulation keeps in a
+ * metadata image ({@link SimMetadata}) and pushes to the coordinator on every change. The internal topics exist from
+ * the start or are created when the coordinator asks for them.
+ * <p>
  * The workload starts every instance and then bounces and crashes instances, while the faults lose and delay
- * requests and responses, fail appends, slow down replication and move the coordinator. After the faulty phase, the
- * simulation lets the group settle and checks that it converged.
+ * requests and responses, fail appends, slow down replication, move the coordinator and change the topics: a source
+ * topic is missing at the start, co-partitioned source topics start with different partition counts, partitions are
+ * added to a source topic, a source topic is deleted and recreated, or an internal topic is deleted. An operator
+ * repairs the topics a while after each change and during the settle phase. After the faulty phase, the simulation
+ * lets the group settle and checks that it converged to the tasks that the topics give the topology.
  * <p>
  * A run is determined by its seed, which draws the {@link Params}, the workload and the faults. Scripted scenarios
  * ({@link #scripted(Params)}) start the instances and place faults themselves.
@@ -119,7 +127,14 @@ public class StreamsGroupSimulation {
         double appendFailure;
         double slowReplication;
 
-        static final List<String> PROFILES = List.of("quiet", "workload", "network", "coordinator", "chaos");
+        // Topology and topics. Topic faults are repaired after a while and at the end of the faulty phase.
+        String topologyShape;
+        boolean internalTopicsCreated;
+        boolean missingSourceTopic;
+        boolean copartitionMismatch;
+        double topicChangePerSecond;
+
+        static final List<String> PROFILES = List.of("quiet", "workload", "network", "coordinator", "topics", "chaos");
 
         static Params random(Random rng, Optional<String> profile, Set<String> disabled) {
             Params p = new Params();
@@ -159,6 +174,15 @@ public class StreamsGroupSimulation {
             maxAssignorDelayMs = rng.nextBoolean() ? 50 : 3000;
             assignmentIntervalMs = List.of(0, 100, 1000, 3000).get(rng.nextInt(4));
             initialRebalanceDelayMs = List.of(0, 500, 3000).get(rng.nextInt(3));
+            topologyShape = SimTopology.SHAPES.get(rng.nextInt(SimTopology.SHAPES.size()));
+            internalTopicsCreated = rng.nextBoolean();
+            if (!this.profile.equals("quiet")) {
+                missingSourceTopic = rng.nextInt(5) == 0;
+                copartitionMismatch = topologyShape.equals("join") && rng.nextInt(3) == 0;
+            }
+            if (this.profile.equals("topics") || this.profile.equals("chaos")) {
+                topicChangePerSecond = rng.nextDouble() * 0.05;
+            }
             bouncePerSecond = 0.05 + rng.nextDouble() * 0.15;
             maxDowntimeMs = 1 + rng.nextInt(4000);
             if (!this.profile.equals("quiet")) {
@@ -185,6 +209,8 @@ public class StreamsGroupSimulation {
             streamsHeartbeatIntervalMs = 500;
             requestTimeoutMs = 5000;
             maxAssignorDelayMs = 1;
+            topologyShape = SimTopology.DEFAULT_SHAPE;
+            internalTopicsCreated = true;
         }
 
         /**
@@ -228,6 +254,15 @@ public class StreamsGroupSimulation {
                 case "initialDelay":
                     initialRebalanceDelayMs = 0;
                     break;
+                case "topologies":
+                    topologyShape = SimTopology.DEFAULT_SHAPE;
+                    break;
+                case "topics":
+                    internalTopicsCreated = true;
+                    missingSourceTopic = false;
+                    copartitionMismatch = false;
+                    topicChangePerSecond = 0;
+                    break;
                 default:
                     throw new IllegalArgumentException("Unknown fault or workload " + name);
             }
@@ -241,7 +276,9 @@ public class StreamsGroupSimulation {
                 streamsHeartbeatIntervalMs + " bounce=" + String.format("%.2f", bouncePerSecond) + " crash=" +
                 String.format("%.3f", crashPerSecond) + " chaos=" + chaosMs + " offload=" +
                 (assignorOffload ? maxAssignorDelayMs : "off") + " interval=" + assignmentIntervalMs + " initialDelay=" +
-                initialRebalanceDelayMs;
+                initialRebalanceDelayMs + " topology=" + topologyShape + " internalTopics=" + (internalTopicsCreated ? "created" : "missing") +
+                (missingSourceTopic ? " missingSource" : "") + (copartitionMismatch ? " copartitionMismatch" : "") +
+                " topicChanges=" + String.format("%.3f", topicChangePerSecond);
         }
     }
 
@@ -279,7 +316,10 @@ public class StreamsGroupSimulation {
     private String currentRequest = "";
 
     final StreamsSimCoordinator coordinator;
-    private final StreamsGroupHeartbeatRequestData.Topology topology = SimNativeStreamsMember.topology();
+    final SimTopology topology;
+    final SimMetadata metadata = new SimMetadata();
+    private final Set<String> pendingTopicCreations = new HashSet<>();
+    private final Optional<String> initiallyMissingTopic;
     final List<Instance> instances = new ArrayList<>();
     final List<SimStreamsMember> members = new ArrayList<>();
     private final Map<SimStreamsMember, Connection> connections = new HashMap<>();
@@ -331,9 +371,23 @@ public class StreamsGroupSimulation {
         this.time = new MockTime(0, 1_000_000L, 0L);
         this.startMs = time.milliseconds();
 
-        MetadataImageBuilder imageBuilder = new MetadataImageBuilder();
-        for (String topic : List.of(SimStreamsMember.INPUT_TOPIC, SimStreamsMember.REPARTITION_TOPIC, SimStreamsMember.CHANGELOG_TOPIC)) {
-            imageBuilder.addTopic(new Uuid(rng.nextLong(), rng.nextLong()), topic, params.numPartitions);
+        this.topology = SimTopology.of(params.topologyShape, params.numPartitions, rng);
+        Map<String, Integer> sourcePartitions = new HashMap<>(topology.sourceTopics);
+        if (params.copartitionMismatch) {
+            for (List<String> group : topology.copartitionGroups()) {
+                String topic = group.get(rng.nextInt(group.size()));
+                sourcePartitions.put(topic, sourcePartitions.get(topic) + 1 + rng.nextInt(3));
+            }
+        }
+        List<String> sources = new ArrayList<>(topology.sourceTopics.keySet());
+        this.initiallyMissingTopic = params.missingSourceTopic ? Optional.of(sources.get(rng.nextInt(sources.size()))) : Optional.empty();
+        for (String topic : sources) {
+            if (initiallyMissingTopic.equals(Optional.of(topic))) continue;
+            metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), sourcePartitions.get(topic));
+        }
+        if (params.internalTopicsCreated) {
+            topology.internalTopicPartitions(topic -> OptionalInt.of(sourcePartitions.get(topic))).orElseThrow().forEach((topic, partitions) ->
+                metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), partitions));
         }
 
         Map<String, Object> configs = new HashMap<>();
@@ -352,8 +406,7 @@ public class StreamsGroupSimulation {
         configs.put(GroupCoordinatorConfig.GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, 0);
         configs.put(GroupCoordinatorConfig.GROUP_MIN_SESSION_TIMEOUT_MS_CONFIG, 1000);
         configs.put(GroupCoordinatorConfig.OFFSET_COMMIT_TIMEOUT_MS_CONFIG, 5000);
-        this.coordinator = coordinatorFactory.create(GROUP_ID, time, new CoordinatorHooks(), configs,
-            imageBuilder.buildCoordinatorMetadataImage());
+        this.coordinator = coordinatorFactory.create(GROUP_ID, time, new CoordinatorHooks(), configs, metadata.image());
     }
 
     /**
@@ -461,6 +514,8 @@ public class StreamsGroupSimulation {
             long delay = rng.nextInt(2000);
             schedule(delay, "start instance " + i, () -> startInitially(instance));
         }
+        initiallyMissingTopic.ifPresent(topic -> schedule(1000 + rng.nextInt((int) params.chaosMs / 2), "create missing source topic",
+            this::repairTopics));
         schedule(5000, "chaos tick", this::chaosTick);
         schedule(params.chaosMs, "end of chaos", this::endChaos);
         long endMs = time.milliseconds() + params.chaosMs + params.settleMs;
@@ -554,6 +609,14 @@ public class StreamsGroupSimulation {
         trace("coordinator resigns " + (keepUncommitted ? "keeping" : "dropping") + " the uncommitted batches; node " +
             node + " elected in " + electionDelayMs + " ms");
         schedule(electionDelayMs, "elect", () -> coordinator.elect(node, 0));
+    }
+
+    void deleteTopic(String topic) {
+        updateMetadata(metadata.delete(topic), "deleted " + topic);
+    }
+
+    void createTopic(String topic, int partitions) {
+        updateMetadata(metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), partitions), "created " + topic);
     }
 
     void checkConvergenceNow() {
@@ -704,6 +767,7 @@ public class StreamsGroupSimulation {
                 electionDelay + " ms, loads in " + loadDuration + " ms");
             schedule(electionDelay, "elect", () -> coordinator.elect(node, loadDuration));
         }
+        if (rng.nextDouble() < params.topicChangePerSecond) changeTopics();
         schedule(1000, "chaos tick", this::chaosTick);
     }
 
@@ -730,9 +794,105 @@ public class StreamsGroupSimulation {
     private void endChaos() {
         chaos = false;
         trace("end of chaos");
+        repairTopicsPeriodically();
         for (SimStreamsMember member : members) {
             if (member.isRunning()) trace("state " + member);
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Topics.
+    // ---------------------------------------------------------------------------------------------
+
+    void updateMetadata(SimMetadata.Update update, String description) {
+        count("topic:" + description.substring(0, description.indexOf(' ')));
+        trace("metadata: " + description + ", topics now " + metadata);
+        coordinator.onMetadataUpdate(update.delta(), update.image());
+    }
+
+    /**
+     * A change of the topics during the faulty phase: partitions are added to a source topic, a source topic is
+     * deleted and recreated, or an internal topic is deleted. The operator repairs the topics after a while.
+     */
+    private void changeTopics() {
+        List<String> sources = topology.sourceTopics.keySet().stream().filter(metadata::exists).toList();
+        List<String> internal = topology.internalTopics().stream().filter(metadata::exists).toList();
+        int kind = rng.nextInt(3);
+        if (kind == 0 && !sources.isEmpty()) {
+            String topic = sources.get(rng.nextInt(sources.size()));
+            int partitions = metadata.partitions(topic).getAsInt() + 1 + rng.nextInt(3);
+            updateMetadata(metadata.addPartitions(topic, partitions), "added partitions to " + topic);
+        } else if (kind == 1 && !sources.isEmpty()) {
+            String topic = sources.get(rng.nextInt(sources.size()));
+            int old = metadata.partitions(topic).getAsInt();
+            int partitions = rng.nextInt(4) == 0 ? Math.max(1, old - 1 - rng.nextInt(2)) : old + rng.nextInt(3);
+            updateMetadata(metadata.delete(topic), "deleted " + topic);
+            schedule(500 + rng.nextInt(10_000), "recreate " + topic, () -> {
+                if (!metadata.exists(topic)) {
+                    updateMetadata(metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), partitions), "recreated " + topic);
+                }
+            });
+        } else if (kind == 2 && !internal.isEmpty()) {
+            String topic = internal.get(rng.nextInt(internal.size()));
+            updateMetadata(metadata.delete(topic), "deleted " + topic);
+        } else {
+            return;
+        }
+        schedule(1000 + rng.nextInt(20_000), "repair topics", this::repairTopics);
+    }
+
+    /**
+     * The operator repairs the topics: it creates the missing source topics with their initial partition counts,
+     * adds partitions to co-partitioned source topics up to the largest partition count of their group, and deletes
+     * the internal topics that do not have the partition count that the topology needs, so that the coordinator asks
+     * for them again.
+     */
+    void repairTopics() {
+        topology.sourceTopics.forEach((topic, partitions) -> {
+            if (!metadata.exists(topic)) {
+                updateMetadata(metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), partitions), "created " + topic);
+            }
+        });
+        for (List<String> group : topology.copartitionGroups()) {
+            int max = group.stream().mapToInt(t -> metadata.partitions(t).getAsInt()).max().orElseThrow();
+            for (String topic : group) {
+                if (metadata.partitions(topic).getAsInt() < max) {
+                    updateMetadata(metadata.addPartitions(topic, max), "added partitions to " + topic);
+                }
+            }
+        }
+        topology.internalTopicPartitions(metadata::partitions).orElseThrow().forEach((topic, partitions) -> {
+            if (metadata.exists(topic) && metadata.partitions(topic).getAsInt() != partitions) {
+                updateMetadata(metadata.delete(topic), "deleted " + topic);
+            }
+        });
+    }
+
+    /**
+     * After the faulty phase, the operator repairs the topics every few seconds, e.g. internal topics that the
+     * coordinator asked for before the last repair and that were created with a partition count that the topology no
+     * longer needs.
+     */
+    private void repairTopicsPeriodically() {
+        repairTopics();
+        schedule(5000, "repair topics", this::repairTopicsPeriodically);
+    }
+
+    /**
+     * The broker creates the internal topics that the coordinator asks for, unless they exist or their creation is in
+     * flight.
+     */
+    private void createTopics(Map<String, CreatableTopic> topics) {
+        new TreeMap<>(topics).forEach((name, topic) -> {
+            if (metadata.exists(name) || !pendingTopicCreations.add(name)) return;
+            long delayMs = scripted ? 1 : 10 + rng.nextInt(500);
+            schedule(delayMs, "create topic " + name, () -> {
+                pendingTopicCreations.remove(name);
+                if (!metadata.exists(name)) {
+                    updateMetadata(metadata.create(name, new Uuid(rng.nextLong(), rng.nextLong()), topic.numPartitions()), "created " + name);
+                }
+            });
+        });
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1020,6 +1180,11 @@ public class StreamsGroupSimulation {
         }
 
         @Override
+        public void createTopics(Map<String, CreatableTopic> topics) {
+            StreamsGroupSimulation.this.createTopics(topics);
+        }
+
+        @Override
         public void onInternalError(String description, Throwable error) {
             violation("coordinator-error", description + ": " + stackTrace(error));
         }
@@ -1090,6 +1255,30 @@ public class StreamsGroupSimulation {
         return tasks;
     }
 
+    static Set<TaskId> allTasks(Map<Integer, Integer> numTasks) {
+        Set<TaskId> tasks = new TreeSet<>(SimStreamsMember.TASK_ORDER);
+        numTasks.forEach((subtopology, n) -> {
+            for (int p = 0; p < n; p++) tasks.add(SimStreamsMember.task(subtopology, p));
+        });
+        return tasks;
+    }
+
+    /**
+     * The number of tasks of each subtopology in the configured topology of the group, if the topology is ready and
+     * was configured for the metadata hash of the group. A heartbeat that fails after configuring the topology leaves
+     * a configured topology for a newer metadata hash than the one of the group.
+     */
+    static Optional<Map<Integer, Integer>> configuredTasks(StreamsGroup group) {
+        return group.configuredTopology()
+            .filter(topology -> topology.isReady() && topology.metadataHash() == group.metadataHash())
+            .flatMap(ConfiguredTopology::subtopologies)
+            .map(subtopologies -> {
+                Map<Integer, Integer> numTasks = new TreeMap<>();
+                subtopologies.forEach((id, subtopology) -> numTasks.put(Integer.parseInt(id), subtopology.numberOfTasks()));
+                return numTasks;
+            });
+    }
+
     static Set<TaskId> activeTasks(TasksTupleWithEpochs tuple) {
         return tasks(tuple.activeTasks());
     }
@@ -1155,14 +1344,27 @@ public class StreamsGroupSimulation {
             others.addAll(tasks(member.assignedTasks().standbyTasks()));
             others.addAll(tasks(member.assignedTasks().warmupTasks()));
         }
-        if (group.state() == StreamsGroup.StreamsGroupState.STABLE &&
-            group.configuredTopology().map(ConfiguredTopology::isReady).orElse(false)) {
-            for (TaskId task : SimStreamsMember.allTasks(params.numPartitions)) {
+        Optional<Set<TaskId>> configured = configuredTasks(group).map(StreamsGroupSimulation::allTasks);
+        if (group.state() == StreamsGroup.StreamsGroupState.STABLE && configured.isPresent()) {
+            for (TaskId task : configured.get()) {
                 if (!owners.containsKey(task)) {
                     violation("stable-unassigned", task + " is assigned to no member of the stable group at assignment epoch " +
                         group.assignmentEpoch());
                 }
             }
+        }
+        if (group.assignmentEpoch() == group.groupEpoch() && configured.isPresent()) {
+            group.targetAssignment().forEach((memberId, target) -> {
+                Set<TaskId> unknown = new TreeSet<>(SimStreamsMember.TASK_ORDER);
+                unknown.addAll(tasks(target.activeTasks()));
+                unknown.addAll(tasks(target.standbyTasks()));
+                unknown.addAll(tasks(target.warmupTasks()));
+                unknown.removeAll(configured.get());
+                if (!unknown.isEmpty()) {
+                    violation("target-unknown-task", "the target assignment of " + nameOf(memberId) + " at epoch " +
+                        group.assignmentEpoch() + " has " + unknown + ", which the configured topology does not have");
+                }
+            });
         }
         activeByProcess.forEach((process, active) -> {
             Set<TaskId> both = new TreeSet<>(SimStreamsMember.TASK_ORDER);
@@ -1259,9 +1461,14 @@ public class StreamsGroupSimulation {
         }
         Set<String> expectedMembers = new TreeSet<>();
         running.forEach(m -> expectedMembers.add(m.memberId()));
+        Optional<Map<Integer, Integer>> numTasks = topology.numTasks(metadata::partitions);
+        if (numTasks.isEmpty()) {
+            violation("convergence", "the topology is not ready with the topics " + metadata);
+            return;
+        }
         Map<TaskId, List<String>> holders = new TreeMap<>(SimStreamsMember.TASK_ORDER);
         running.forEach(m -> m.ownedActive.forEach(task -> holders.computeIfAbsent(task, __ -> new ArrayList<>()).add(m.name)));
-        for (TaskId task : SimStreamsMember.allTasks(params.numPartitions)) {
+        for (TaskId task : allTasks(numTasks.get())) {
             List<String> list = holders.getOrDefault(task, List.of());
             if (list.size() != 1) violation("convergence", task + " is active on " + list);
         }
@@ -1280,6 +1487,12 @@ public class StreamsGroupSimulation {
     }
 
     void checkStreamsGroupConvergence(StreamsGroup streamsGroup, List<SimStreamsMember> running, Set<String> expectedMembers) {
+        Optional<Map<Integer, Integer>> configured = configuredTasks(streamsGroup);
+        Optional<Map<Integer, Integer>> needed = topology.numTasks(metadata::partitions);
+        if (!configured.equals(needed)) {
+            violation("convergence", "the configured topology has tasks " + configured + " but the topics " + metadata +
+                " need " + needed);
+        }
         Map<String, String> targets = new TreeMap<>();
         streamsGroup.targetAssignment().forEach((memberId, target) -> targets.put(nameOf(memberId), String.valueOf(target)));
         trace("target assignment at epoch " + streamsGroup.assignmentEpoch() + ": " + targets);

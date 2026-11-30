@@ -49,7 +49,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     final String memberId;
     final int rebalanceTimeoutMs;
     final long requestTimeoutMs;
-    final StreamsGroupHeartbeatRequestData.Topology topology;
+    final SimTopology topology;
 
     int memberEpoch;
     int heartbeatIntervalMs;
@@ -76,33 +76,13 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         String userEndpoint,
         int rebalanceTimeoutMs,
         long requestTimeoutMs,
-        StreamsGroupHeartbeatRequestData.Topology topology
+        SimTopology topology
     ) {
         super(env, name, processId, instanceId, userEndpoint);
         this.memberId = memberId;
         this.rebalanceTimeoutMs = rebalanceTimeoutMs;
         this.requestTimeoutMs = requestTimeoutMs;
         this.topology = topology;
-    }
-
-    /**
-     * The topology of the application with the given number of partitions.
-     */
-    static StreamsGroupHeartbeatRequestData.Topology topology() {
-        return new StreamsGroupHeartbeatRequestData.Topology()
-            .setEpoch(0)
-            .setSubtopologies(List.of(
-                new StreamsGroupHeartbeatRequestData.Subtopology()
-                    .setSubtopologyId("0")
-                    .setSourceTopics(List.of(INPUT_TOPIC))
-                    .setRepartitionSinkTopics(List.of(REPARTITION_TOPIC)),
-                new StreamsGroupHeartbeatRequestData.Subtopology()
-                    .setSubtopologyId("1")
-                    .setRepartitionSourceTopics(List.of(new StreamsGroupHeartbeatRequestData.TopicInfo()
-                        .setName(REPARTITION_TOPIC)))
-                    .setStateChangelogTopics(List.of(new StreamsGroupHeartbeatRequestData.TopicInfo()
-                        .setName(CHANGELOG_TOPIC)))
-            ));
     }
 
     @Override
@@ -209,7 +189,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
             .setActiveTasks(taskIds(ownedActive))
             .setStandbyTasks(taskIds(ownedStandby))
             .setWarmupTasks(taskIds(ownedWarmup));
-        if (memberEpoch == 0) request.setTopology(topology);
+        if (memberEpoch == 0) request.setTopology(topology.toRequest());
         if (env.rng().nextInt(3) == 0) reportOffsets(request);
         env.send(this, new Request<StreamsGroupHeartbeatResponseData>(
             ApiKeys.STREAMS_GROUP_HEARTBEAT,
@@ -234,10 +214,10 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         List<StreamsGroupHeartbeatRequestData.TaskOffset> taskOffsets = new ArrayList<>();
         List<StreamsGroupHeartbeatRequestData.TaskOffset> endOffsets = new ArrayList<>();
         for (TaskId task : ownedActive) {
-            if (task.subtopology() == 1) offsets.put(task, END_OFFSET);
+            if (topology.isStateful(task.subtopology())) offsets.put(task, END_OFFSET);
         }
         for (TaskId task : union(ownedStandby, ownedWarmup)) {
-            if (task.subtopology() == 1) offsets.merge(task, 400L, (a, b) -> Math.min(END_OFFSET, a + b));
+            if (topology.isStateful(task.subtopology())) offsets.merge(task, 400L, (a, b) -> Math.min(END_OFFSET, a + b));
         }
         Map<TaskId, Long> sorted = new TreeMap<>(TASK_ORDER);
         sorted.putAll(offsets);
@@ -317,8 +297,12 @@ public class SimNativeStreamsMember extends SimStreamsMember {
                 scheduleHeartbeat(1000);
                 return;
             default:
-                env.violation("native-fatal-error", name + " StreamsGroupHeartbeat at epoch " + sentEpoch + " failed with " +
-                    error + ": " + response.errorMessage());
+                // The coordinator rejects a heartbeat whose owned tasks are not in the configured topology, e.g.
+                // after a source topic was recreated with fewer partitions.
+                boolean ownedTaskRejected = error == Errors.INVALID_REQUEST && response.errorMessage() != null &&
+                    response.errorMessage().contains("is invalid. Number of tasks for this subtopology");
+                env.violation(ownedTaskRejected ? "owned-task-rejected" : "native-fatal-error", name +
+                    " StreamsGroupHeartbeat at epoch " + sentEpoch + " failed with " + error + ": " + response.errorMessage());
                 fatal = true;
                 ownedActive.clear();
                 ownedStandby.clear();

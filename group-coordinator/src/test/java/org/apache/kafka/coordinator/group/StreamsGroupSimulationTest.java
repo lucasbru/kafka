@@ -43,11 +43,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * <ul>
  *   <li>{@code streams.sim.seeds} and {@code streams.sim.firstSeed}: the seeds to run.</li>
  *   <li>{@code streams.sim.threads}: the number of seeds that run in parallel.</li>
- *   <li>{@code streams.sim.profile}: quiet, workload, network, coordinator or chaos. Drawn from the seed by
+ *   <li>{@code streams.sim.profile}: quiet, workload, network, coordinator, topics or chaos. Drawn from the seed by
  *       default.</li>
  *   <li>{@code streams.sim.disable}: the kinds of faults and workload to turn off, separated by commas, e.g.
  *       {@code failover,network}. Besides faults, {@code offload}, {@code assignmentInterval} and {@code initialDelay}
- *       turn off the offloading of the assignor, the assignment interval and the initial rebalance delay.</li>
+ *       turn off the offloading of the assignor, the assignment interval and the initial rebalance delay,
+ *       {@code topologies} runs the default topology only, and {@code topics} turns off the topic faults.</li>
  *   <li>{@code streams.sim.verbose}: prints the trace of every run with a violation.</li>
  *   <li>{@code streams.sim.logLevel}: the level of the coordinator loggers, off by default.</li>
  * </ul>
@@ -61,9 +62,12 @@ public class StreamsGroupSimulationTest {
      *       a session timeout (KAFKA-21279).</li>
      *   <li>{@code stale-request-processed}: a streams group heartbeat that the member gave up on, e.g. after a request
      *       timeout, is processed later and changes the member's tasks from the owned tasks it reports.</li>
+     *   <li>{@code owned-task-rejected}: after a source topic is recreated with fewer partitions, the coordinator
+     *       rejects the heartbeat of a member that still owns a task of a removed partition with INVALID_REQUEST
+     *       instead of revoking the task ({@link StreamsGroupScenariosTest#testSourceTopicRecreatedWithFewerPartitions}).</li>
      * </ul>
      */
-    static final Set<String> KNOWN_ISSUES = Set.of("failed-leave-ghost", "stale-request-processed");
+    static final Set<String> KNOWN_ISSUES = Set.of("failed-leave-ghost", "stale-request-processed", "owned-task-rejected");
 
     @BeforeAll
     public static void setUpLogging() {

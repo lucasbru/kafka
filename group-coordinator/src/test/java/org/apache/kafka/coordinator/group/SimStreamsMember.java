@@ -31,10 +31,10 @@ import java.util.function.Consumer;
  * speaks, e.g. the streams protocol ({@link SimNativeStreamsMember}). The members of one instance share a process id.
  * A member models one incarnation of a thread: a restart of the instance creates new members.
  * <p>
- * The application has one fixed topology: subtopology 0 reads the input topic and writes to the repartition topic,
- * and subtopology 1 reads the repartition topic and has a state store with a changelog topic. All three topics have
- * the same number of partitions, so task {@code s_p} reads partition {@code p} of the source topic of subtopology
- * {@code s}.
+ * The application runs a {@link SimTopology}. The topic helpers of this class are for the default shape: subtopology 0
+ * reads the input topic and writes to the repartition topic, and subtopology 1 reads the repartition topic and has a
+ * state store with a changelog topic. All three topics have the same number of partitions, so task {@code s_p} reads
+ * partition {@code p} of the source topic of subtopology {@code s}.
  */
 public abstract class SimStreamsMember {
 
@@ -79,6 +79,7 @@ public abstract class SimStreamsMember {
          */
         <R> void send(SimStreamsMember member, Request<R> request);
 
+        /** The number of partitions of the input topic of the default topology. */
         int numPartitions();
 
         /**

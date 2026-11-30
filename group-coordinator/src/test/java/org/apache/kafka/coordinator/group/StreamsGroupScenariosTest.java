@@ -21,6 +21,7 @@ import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -124,6 +125,31 @@ public class StreamsGroupScenariosTest {
         sim.startInstance(0);
         sim.at(5_000, "start instance 1", () -> sim.startInstance(1));
         sim.at(5_500, "start instance 2", () -> sim.startInstance(2));
+        sim.runUntil(60_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
+
+    /**
+     * The source topic of a stateless application is deleted and recreated with fewer partitions before the members
+     * heartbeat again. The members that
+     * own tasks of the removed partitions report them in their next heartbeat, which the coordinator rejects with
+     * INVALID_REQUEST, a fatal error for the client, instead of revoking the tasks.
+     */
+    @Test
+    @Disabled("Known issue owned-task-rejected, see StreamsGroupSimulationTest#KNOWN_ISSUES")
+    public void testSourceTopicRecreatedWithFewerPartitions() {
+        StreamsGroupSimulation.Params params = StreamsGroupSimulation.Params.scripted(4);
+        params.topologyShape = "stateless";
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(params);
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.startInstance(1);
+        sim.at(10_000, "recreate input", () -> {
+            sim.deleteTopic("input");
+            sim.createTopic("input", 2);
+        });
         sim.runUntil(60_000);
         sim.checkConvergenceNow();
         assertEquals(List.of(), sim.violations());

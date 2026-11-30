@@ -23,6 +23,7 @@ import org.apache.kafka.common.errors.InvalidRequestException;
 import org.apache.kafka.common.errors.NotCoordinatorException;
 import org.apache.kafka.common.errors.NotEnoughReplicasException;
 import org.apache.kafka.common.errors.TimeoutException;
+import org.apache.kafka.common.message.CreateTopicsRequestData.CreatableTopic;
 import org.apache.kafka.common.message.StreamsGroupHeartbeatRequestData;
 import org.apache.kafka.common.message.StreamsGroupHeartbeatResponseData;
 import org.apache.kafka.common.network.ClientInformation;
@@ -39,6 +40,7 @@ import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorExecutorImpl;
+import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataDelta;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorRecord;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorResult;
@@ -93,7 +95,8 @@ import static org.apache.kafka.coordinator.common.runtime.CoordinatorOperationEx
  * that scheduled the job, so a result that arrives after a failover fails with NOT_COORDINATOR, and the leader cancels
  * its jobs when it resigns.
  * <p>
- * No topology description plugin is configured.
+ * The coordinator starts with the metadata image it is created with and follows {@link #onMetadataUpdate}. No topology
+ * description plugin is configured.
  */
 public class StreamsSimCoordinator {
 
@@ -135,6 +138,12 @@ public class StreamsSimCoordinator {
 
         /** Whether the append of the batch of the operation fails. The request is null for operations of the timer. */
         boolean failAppend(String operation, Object request);
+
+        /**
+         * The broker creates the internal topics that a streams group heartbeat asks for, as {@code KafkaApis} does
+         * through the auto topic creation manager.
+         */
+        default void createTopics(Map<String, CreatableTopic> topics) { }
 
         /** An error that the real coordinator would log as unexpected. */
         void onInternalError(String description, Throwable error);
@@ -352,7 +361,7 @@ public class StreamsSimCoordinator {
     protected final GroupCoordinatorConfig config;
     private final GroupConfigManager groupConfigManager;
     private final GroupCoordinatorMetrics metrics;
-    private final CoordinatorMetadataImage image;
+    private CoordinatorMetadataImage image;
 
     private final List<Batch> log = new ArrayList<>();
     private long highWatermark;
@@ -447,6 +456,15 @@ public class StreamsSimCoordinator {
         current = null;
         status = Status.NONE;
         coordinatorNodeId = -1;
+    }
+
+    /**
+     * The metadata of the cluster changed. The active coordinator gets the change, and a coordinator that loads later
+     * starts from the new image.
+     */
+    public void onMetadataUpdate(CoordinatorMetadataDelta delta, CoordinatorMetadataImage newImage) {
+        image = newImage;
+        if (current != null && current.active) current.shard.onMetadataUpdate(delta, newImage);
     }
 
     public Status status() {
@@ -720,6 +738,7 @@ public class StreamsSimCoordinator {
                         LOG
                     ));
                 } else {
+                    if (!result.creatableTopics().isEmpty()) hooks.createTopics(result.creatableTopics());
                     respond.accept(result.data());
                 }
             });
