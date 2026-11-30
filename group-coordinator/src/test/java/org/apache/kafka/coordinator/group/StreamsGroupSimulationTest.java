@@ -46,7 +46,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *   <li>{@code streams.sim.profile}: quiet, workload, network, coordinator or chaos. Drawn from the seed by
  *       default.</li>
  *   <li>{@code streams.sim.disable}: the kinds of faults and workload to turn off, separated by commas, e.g.
- *       {@code failover,network}.</li>
+ *       {@code failover,network}. Besides faults, {@code offload}, {@code assignmentInterval} and {@code initialDelay}
+ *       turn off the offloading of the assignor, the assignment interval and the initial rebalance delay.</li>
  *   <li>{@code streams.sim.verbose}: prints the trace of every run with a violation.</li>
  *   <li>{@code streams.sim.logLevel}: the level of the coordinator loggers, off by default.</li>
  * </ul>

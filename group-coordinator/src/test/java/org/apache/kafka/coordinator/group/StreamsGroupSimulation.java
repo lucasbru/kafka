@@ -98,6 +98,13 @@ public class StreamsGroupSimulation {
         long chaosMs;
         long settleMs;
 
+        // Assignment scheduling of the coordinator. Scripted scenarios run every offloaded assignor run for
+        // maxAssignorDelayMs.
+        boolean assignorOffload;
+        int maxAssignorDelayMs;
+        int assignmentIntervalMs;
+        int initialRebalanceDelayMs;
+
         // Workload during the faulty phase.
         double bouncePerSecond;
         double crashPerSecond;
@@ -148,6 +155,10 @@ public class StreamsGroupSimulation {
             requestTimeoutMs = 5000;
             chaosMs = 60_000 + rng.nextInt(90_000);
             settleMs = 60_000;
+            assignorOffload = rng.nextInt(4) != 0;
+            maxAssignorDelayMs = rng.nextBoolean() ? 50 : 3000;
+            assignmentIntervalMs = List.of(0, 100, 1000, 3000).get(rng.nextInt(4));
+            initialRebalanceDelayMs = List.of(0, 500, 3000).get(rng.nextInt(3));
             bouncePerSecond = 0.05 + rng.nextDouble() * 0.15;
             maxDowntimeMs = 1 + rng.nextInt(4000);
             if (!this.profile.equals("quiet")) {
@@ -173,6 +184,7 @@ public class StreamsGroupSimulation {
             streamsSessionTimeoutMs = 6000;
             streamsHeartbeatIntervalMs = 500;
             requestTimeoutMs = 5000;
+            maxAssignorDelayMs = 1;
         }
 
         /**
@@ -207,6 +219,15 @@ public class StreamsGroupSimulation {
                 case "standbys":
                     numStandbyReplicas = 0;
                     break;
+                case "offload":
+                    assignorOffload = false;
+                    break;
+                case "assignmentInterval":
+                    assignmentIntervalMs = 0;
+                    break;
+                case "initialDelay":
+                    initialRebalanceDelayMs = 0;
+                    break;
                 default:
                     throw new IllegalArgumentException("Unknown fault or workload " + name);
             }
@@ -218,7 +239,9 @@ public class StreamsGroupSimulation {
                 " static=" + staticProbability + " refiner=" + (warmupRefiner ? "warmup" : "noop") + " warmups=" + numWarmupReplicas +
                 " standbys=" + numStandbyReplicas + " streamsSession=" + streamsSessionTimeoutMs + " streamsHb=" +
                 streamsHeartbeatIntervalMs + " bounce=" + String.format("%.2f", bouncePerSecond) + " crash=" +
-                String.format("%.3f", crashPerSecond) + " chaos=" + chaosMs;
+                String.format("%.3f", crashPerSecond) + " chaos=" + chaosMs + " offload=" +
+                (assignorOffload ? maxAssignorDelayMs : "off") + " interval=" + assignmentIntervalMs + " initialDelay=" +
+                initialRebalanceDelayMs;
         }
     }
 
@@ -314,9 +337,9 @@ public class StreamsGroupSimulation {
         }
 
         Map<String, Object> configs = new HashMap<>();
-        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNOR_OFFLOAD_ENABLE_CONFIG, false);
-        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNMENT_INTERVAL_MS_CONFIG, 0);
-        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, 0);
+        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNOR_OFFLOAD_ENABLE_CONFIG, params.assignorOffload);
+        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNMENT_INTERVAL_MS_CONFIG, params.assignmentIntervalMs);
+        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, params.initialRebalanceDelayMs);
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_SESSION_TIMEOUT_MS_CONFIG, params.streamsSessionTimeoutMs);
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_MIN_SESSION_TIMEOUT_MS_CONFIG, 1000);
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_HEARTBEAT_INTERVAL_MS_CONFIG, params.streamsHeartbeatIntervalMs);
@@ -963,6 +986,14 @@ public class StreamsGroupSimulation {
             if (scripted) return 1;
             if (chaos && rng.nextDouble() < params.slowReplication) return 1000 + rng.nextInt(8000);
             return 1 + rng.nextInt(10);
+        }
+
+        @Override
+        public long assignorDelayMs() {
+            count("assignor-offloaded");
+            long delayMs = scripted ? params.maxAssignorDelayMs : rng.nextInt(params.maxAssignorDelayMs + 1);
+            trace("offloaded assignor run completes in " + delayMs + " ms");
+            return delayMs;
         }
 
         @Override

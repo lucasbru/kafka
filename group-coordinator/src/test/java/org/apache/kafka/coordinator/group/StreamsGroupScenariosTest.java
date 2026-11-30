@@ -85,4 +85,47 @@ public class StreamsGroupScenariosTest {
         sim.checkConvergenceNow();
         assertEquals(List.of(), sim.violations());
     }
+
+    /**
+     * The coordinator moves while an offloaded assignor run for a bounce is in flight. The leader that scheduled the
+     * run cancels it when it resigns, and the new leader runs the assignor again.
+     */
+    @Test
+    public void testOffloadedAssignorRunLostOnFailover() {
+        StreamsGroupSimulation.Params params = StreamsGroupSimulation.Params.scripted(4);
+        params.assignorOffload = true;
+        params.maxAssignorDelayMs = 2000;
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(params);
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.startInstance(1);
+        sim.at(10_000, "bounce instance 1", () -> sim.bounceInstance(1, false, 100));
+        sim.at(10_500, "failover", () -> sim.failover(1, 200, true));
+        sim.runUntil(60_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
+
+    /**
+     * A member joins while an offloaded assignor run is in flight. The result of the run is installed for its older
+     * epoch, and the next run assigns tasks to the new member.
+     */
+    @Test
+    public void testOffloadedAssignorRunOvertakenByJoin() {
+        StreamsGroupSimulation.Params params = StreamsGroupSimulation.Params.scripted(4);
+        params.assignorOffload = true;
+        params.maxAssignorDelayMs = 2000;
+        params.assignmentIntervalMs = 1000;
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(params);
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.at(5_000, "start instance 1", () -> sim.startInstance(1));
+        sim.at(5_500, "start instance 2", () -> sim.startInstance(2));
+        sim.runUntil(60_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
 }

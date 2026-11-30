@@ -38,12 +38,12 @@ import org.apache.kafka.common.security.auth.SecurityProtocol;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.utils.internals.LogContext;
+import org.apache.kafka.coordinator.common.runtime.CoordinatorExecutorImpl;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorRecord;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorResult;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorShardScheduler;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorTimerImpl;
-import org.apache.kafka.coordinator.common.runtime.MockCoordinatorExecutor;
 import org.apache.kafka.coordinator.group.classic.ClassicGroup;
 import org.apache.kafka.coordinator.group.classic.ClassicGroupMember;
 import org.apache.kafka.coordinator.group.metrics.GroupCoordinatorMetrics;
@@ -67,7 +67,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -85,6 +87,11 @@ import static org.apache.kafka.coordinator.common.runtime.CoordinatorOperationEx
  * high watermark passes their batch; failed appends revert the state to the start of the batch; writes time out; and a
  * failover truncates the log to a point between the high watermark and the log end before the new leader replays it.
  * The append future of a result is completed with the operation, as {@code CoordinatorRuntime} does.
+ * <p>
+ * Offloaded assignor runs go through the real {@link CoordinatorExecutorImpl}, whose thread pool runs each job on the
+ * simulation clock after {@link Hooks#assignorDelayMs()}. The result is written by a write operation of the leader
+ * that scheduled the job, so a result that arrives after a failover fails with NOT_COORDINATOR, and the leader cancels
+ * its jobs when it resigns.
  * <p>
  * No topology description plugin is configured.
  */
@@ -120,6 +127,11 @@ public class StreamsSimCoordinator {
 
         /** The time until a written batch is committed. */
         long replicationDelayMs();
+
+        /** The time from the submission of an offloaded assignor run until the run completes. */
+        default long assignorDelayMs() {
+            return 0;
+        }
 
         /** Whether the append of the batch of the operation fails. The request is null for operations of the timer. */
         boolean failAppend(String operation, Object request);
@@ -170,6 +182,7 @@ public class StreamsSimCoordinator {
         final GroupMetadataManager groupMetadataManager;
         final GroupCoordinatorShard shard;
         final CoordinatorTimerImpl<CoordinatorRecord> timer;
+        final CoordinatorExecutorImpl<CoordinatorRecord> executor;
         final TreeMap<Long, List<Deferred>> deferred = new TreeMap<>();
         long lastWrittenOffset;
         long lastCommittedOffset;
@@ -180,6 +193,7 @@ public class StreamsSimCoordinator {
             LogContext logContext = new LogContext("[Coordinator " + generation + "] ");
             this.snapshotRegistry = new SnapshotRegistry(logContext);
             this.timer = new CoordinatorTimerImpl<>(logContext, new SimTimer(this), this);
+            this.executor = new CoordinatorExecutorImpl<>(logContext, new SimExecutorService(), this);
             // GroupCoordinatorShard.Builder#build, keeping the group metadata manager.
             GroupCoordinatorMetricsShard metricsShard = metrics.newMetricsShard(snapshotRegistry, COORDINATOR_PARTITION);
             this.groupMetadataManager = new GroupMetadataManager.Builder()
@@ -187,7 +201,7 @@ public class StreamsSimCoordinator {
                 .withSnapshotRegistry(snapshotRegistry)
                 .withTime(time)
                 .withTimer(timer)
-                .withExecutor(new MockCoordinatorExecutor<>())
+                .withExecutor(executor)
                 .withConfig(config)
                 .withGroupConfigManager(groupConfigManager)
                 .withGroupCoordinatorMetricsShard(metricsShard)
@@ -299,6 +313,39 @@ public class StreamsSimCoordinator {
         public void close() { }
     }
 
+    /**
+     * The thread pool of the {@link CoordinatorExecutorImpl}, on the simulation clock.
+     */
+    private final class SimExecutorService extends AbstractExecutorService {
+        @Override
+        public void execute(Runnable command) {
+            hooks.schedule(hooks.assignorDelayMs(), "assignor run", command);
+        }
+
+        @Override
+        public void shutdown() { }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            return List.of();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return false;
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return false;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return false;
+        }
+    }
+
     private final String groupId;
     private final Time time;
     protected final Hooks hooks;
@@ -381,6 +428,7 @@ public class StreamsSimCoordinator {
         Incarnation incarnation = current;
         incarnation.active = false;
         incarnation.timer.cancelAll();
+        incarnation.executor.cancelAll();
         if (status == Status.ACTIVE) incarnation.shard.onUnloaded();
         List<Deferred> pending = new ArrayList<>();
         incarnation.deferred.values().forEach(pending::addAll);
