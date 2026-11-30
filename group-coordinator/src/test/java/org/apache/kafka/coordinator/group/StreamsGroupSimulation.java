@@ -100,7 +100,14 @@ public class StreamsGroupSimulation {
         boolean warmupRefiner;
         int numWarmupReplicas;
         int numStandbyReplicas;
-        long acceptableRecoveryLag = 100;
+        long acceptableRecoveryLag;
+
+        // Clients. Each instance uses heartbeat version 0 with version0Probability, and has a rack id if rackIds is
+        // set. An instance has a value for each tag key of rackAwareTags, except with missingClientTagProbability.
+        double version0Probability;
+        boolean rackIds;
+        List<String> rackAwareTags = List.of();
+        double missingClientTagProbability;
         int rebalanceTimeoutMs;
         int streamsSessionTimeoutMs;
         int streamsHeartbeatIntervalMs;
@@ -165,7 +172,12 @@ public class StreamsGroupSimulation {
             staticProbability = rng.nextInt(3) == 0 ? 0.5 : 0.0;
             warmupRefiner = rng.nextBoolean();
             numWarmupReplicas = rng.nextInt(3);
-            numStandbyReplicas = rng.nextInt(4) == 0 ? 1 : 0;
+            numStandbyReplicas = List.of(0, 0, 1, 2).get(rng.nextInt(4));
+            acceptableRecoveryLag = List.of(0L, 100L, 1000L, 10_000L).get(rng.nextInt(4));
+            version0Probability = rng.nextBoolean() ? 0 : 0.2 + rng.nextDouble() * 0.4;
+            rackIds = rng.nextBoolean();
+            rackAwareTags = List.of(List.<String>of(), List.of("zone"), List.of("zone", "host")).get(rng.nextInt(3));
+            missingClientTagProbability = rng.nextInt(4) == 0 ? 0.2 : 0;
             rebalanceTimeoutMs = 10_000 + rng.nextInt(3) * 5000;
             streamsSessionTimeoutMs = 6000 + rng.nextInt(5) * 1000;
             streamsHeartbeatIntervalMs = 500 + rng.nextInt(3) * 500;
@@ -211,6 +223,7 @@ public class StreamsGroupSimulation {
             streamsHeartbeatIntervalMs = 500;
             requestTimeoutMs = 5000;
             maxAssignorDelayMs = 1;
+            acceptableRecoveryLag = 100;
             topologyShape = SimTopology.DEFAULT_SHAPE;
             internalTopicsCreated = true;
         }
@@ -256,6 +269,14 @@ public class StreamsGroupSimulation {
                 case "initialDelay":
                     initialRebalanceDelayMs = 0;
                     break;
+                case "version0":
+                    version0Probability = 0;
+                    break;
+                case "racks":
+                    rackIds = false;
+                    rackAwareTags = List.of();
+                    missingClientTagProbability = 0;
+                    break;
                 case "topologies":
                     topologyShape = SimTopology.DEFAULT_SHAPE;
                     break;
@@ -274,7 +295,9 @@ public class StreamsGroupSimulation {
         public String toString() {
             return "profile=" + profile + " partitions=" + numPartitions + " instances=" + numInstances + "x" + numThreads +
                 " static=" + staticProbability + " refiner=" + (warmupRefiner ? "warmup" : "noop") + " warmups=" + numWarmupReplicas +
-                " standbys=" + numStandbyReplicas + " streamsSession=" + streamsSessionTimeoutMs + " streamsHb=" +
+                " standbys=" + numStandbyReplicas + " lag=" + acceptableRecoveryLag + " version0=" +
+                String.format("%.2f", version0Probability) + " racks=" + rackIds + " tags=" + rackAwareTags +
+                (missingClientTagProbability > 0 ? " missingTags" : "") + " streamsSession=" + streamsSessionTimeoutMs + " streamsHb=" +
                 streamsHeartbeatIntervalMs + " bounce=" + String.format("%.2f", bouncePerSecond) + " crash=" +
                 String.format("%.3f", crashPerSecond) + " chaos=" + chaosMs + " offload=" +
                 (assignorOffload ? maxAssignorDelayMs : "off") + " interval=" + assignmentIntervalMs + " initialDelay=" +
@@ -343,12 +366,16 @@ public class StreamsGroupSimulation {
     private final Map<TaskId, Long> unheldSinceMs = new TreeMap<>(SimStreamsMember.TASK_ORDER);
     /** The active tasks that the coordinator assigned to each member at the previous step, without those pending revocation. */
     private Map<String, Set<TaskId>> previousAssignedActive = Map.of();
+    /** The standby and warm-up tasks that the coordinator assigned to each member at the previous step. */
+    private Map<String, Set<TaskId>> previousCopies = Map.of();
     /**
      * The processes that held a caught-up standby or warm-up copy of each stateful task while the task was assigned to
      * its current active owner, as reported to the coordinator.
      */
     private final Map<TaskId, Set<String>> caughtUpProcesses = new TreeMap<>(SimStreamsMember.TASK_ORDER);
     private final Map<TaskId, String> activeOwners = new TreeMap<>(SimStreamsMember.TASK_ORDER);
+    /** The assignment epochs at which the configured topology was not ready at some step. */
+    private final Set<Integer> assignmentEpochsWithUnreadyTopology = new HashSet<>();
     /** The stateful tasks whose current active owner reported at some step that it restores the task. */
     private final Set<TaskId> restoredByOwner = new TreeSet<>(SimStreamsMember.TASK_ORDER);
     private final List<String> violations = new ArrayList<>();
@@ -417,6 +444,7 @@ public class StreamsGroupSimulation {
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_NUM_WARMUP_REPLICAS_CONFIG, params.numWarmupReplicas);
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_NUM_STANDBY_REPLICAS_CONFIG, params.numStandbyReplicas);
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ACCEPTABLE_RECOVERY_LAG_CONFIG, params.acceptableRecoveryLag);
+        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_RACK_AWARE_ASSIGNMENT_TAGS_CONFIG, String.join(",", params.rackAwareTags));
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNMENT_REFINER_CLASS_CONFIG,
             params.warmupRefiner ? AssignmentRefinerImpl.class.getName() : NoOpAssignmentRefiner.class.getName());
         configs.put(GroupCoordinatorConfig.GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, 0);
@@ -681,11 +709,21 @@ public class StreamsGroupSimulation {
         final List<SimStreamsMember> threads = new ArrayList<>();
         /** The changelog offsets of the tasks whose state the instance has on disk. */
         final Map<TaskId, Long> stateDirectory = new HashMap<>();
+        final SimNativeStreamsMember.Client client;
 
         Instance(int index, UUID processId, boolean isStatic) {
             this.index = index;
             this.processId = processId;
             this.isStatic = isStatic;
+            short version = (short) (rng.nextDouble() < params.version0Probability ? 0 : 1);
+            String rackId = params.rackIds ? "rack" + rng.nextInt(3) : null;
+            Map<String, String> clientTags = new TreeMap<>();
+            for (String key : params.rackAwareTags) {
+                if (rng.nextDouble() >= params.missingClientTagProbability) {
+                    clientTags.put(key, key.equals("host") ? "host" + index : key + rng.nextInt(2));
+                }
+            }
+            this.client = new SimNativeStreamsMember.Client(version, rackId, clientTags);
         }
 
         boolean running() {
@@ -727,7 +765,7 @@ public class StreamsGroupSimulation {
     SimStreamsMember newMember(Instance instance, int thread, String instanceId, String endpoint) {
         return new SimNativeStreamsMember(env, memberName("N", instance, thread), new Uuid(rng.nextLong(), rng.nextLong()).toString(),
             instance.processId, instanceId, endpoint, params.rebalanceTimeoutMs, params.requestTimeoutMs, topology,
-            instance.stateDirectory);
+            instance.stateDirectory, instance.client);
     }
 
     static String memberName(String prefix, Instance instance, int thread) {
@@ -1452,9 +1490,9 @@ public class StreamsGroupSimulation {
      * With warm-up tasks, a stateful active task that its owner runs is taken away from it only for a member whose
      * process has caught up on the task's state. The coordinator starts to take a task away from its owner by moving
      * it to the owner's tasks pending revocation, for the owner in the target assignment. The documented exceptions
-     * are moves while the topology is not ready, which the coordinator does not refine, moves within a process, a
-     * new owner that does not report its restore progress (heartbeat version 0), and an owner that has not restored
-     * the task yet. Since the coordinator decides the move before the owner learns of
+     * are moves within a process, a new owner that does not report its restore progress (heartbeat version 0), and
+     * an owner that has not restored the task yet. A cold move towards the target assignment of an assignment epoch
+     * at which the topology was not ready is the known issue cold-migration-unready-topology. Since the coordinator decides the move before the owner learns of
      * it, a caught-up copy counts, and the owner counts as restoring, if it was reported at any step since the owner
      * got the task.
      */
@@ -1468,14 +1506,23 @@ public class StreamsGroupSimulation {
             }
             if (reportedRestoring(group, memberId, task)) restoredByOwner.add(task);
         }));
+        // A member reports that its copy caught up in the heartbeat in which it may lose the copy, e.g. when its
+        // warm-up task becomes the active task of a member of the same process, so the copies of the previous step
+        // count too.
+        Map<String, Set<TaskId>> currentCopies = new HashMap<>();
         for (StreamsGroupMember member : group.members().values()) {
             Set<TaskId> copies = tasks(member.assignedTasks().standbyTasks());
             copies.addAll(tasks(member.assignedTasks().warmupTasks()));
+            currentCopies.put(member.memberId(), new HashSet<>(copies));
+            copies.addAll(previousCopies.getOrDefault(member.memberId(), Set.of()));
             for (TaskId task : copies) {
                 if (topology.isStateful(task.subtopology()) && reportedCaughtUp(group, member.memberId(), task)) {
                     caughtUpProcesses.computeIfAbsent(task, __ -> new TreeSet<>()).add(member.processId());
                 }
             }
+        }
+        if (!group.configuredTopology().map(ConfiguredTopology::isReady).orElse(false)) {
+            assignmentEpochsWithUnreadyTopology.add(group.assignmentEpoch());
         }
         if (params.warmupRefiner && params.numWarmupReplicas > 0) {
             Map<TaskId, String> targetOwners = new TreeMap<>(SimStreamsMember.TASK_ORDER);
@@ -1487,16 +1534,15 @@ public class StreamsGroupSimulation {
                     if (!topology.isStateful(task.subtopology())) continue;
                     StreamsGroupMember newOwner = Optional.ofNullable(targetOwners.get(task)).map(id -> group.members().get(id)).orElse(null);
                     if (newOwner == null || restoredByOwner.contains(task) || reportedRestoring(group, owner.memberId(), task)) continue;
-                    if (!group.configuredTopology().map(ConfiguredTopology::isReady).orElse(false)) {
-                        count("migration:topology-not-ready");
-                    } else if (newOwner.processId().equals(owner.processId())) {
+                    if (newOwner.processId().equals(owner.processId())) {
                         count("migration:same-process");
                     } else if (group.heartbeatVersions().getOrDefault(newOwner.memberId(), 1) == 0) {
                         count("migration:version-0");
                     } else if (caughtUpProcesses.getOrDefault(task, Set.of()).contains(newOwner.processId())) {
                         count("migration:warm");
                     } else {
-                        violation("cold-migration", task + " is taken away from " + nameOf(owner.memberId()) + ", which runs it, for " +
+                        violation(assignmentEpochsWithUnreadyTopology.contains(group.assignmentEpoch()) ?
+                            "cold-migration-unready-topology" : "cold-migration", task + " is taken away from " + nameOf(owner.memberId()) + ", which runs it, for " +
                             nameOf(newOwner.memberId()) + ", whose process did not report a caught-up copy; caught up on " +
                             caughtUpProcesses.getOrDefault(task, Set.of()) + " at group epoch " + group.groupEpoch());
                     }
@@ -1504,6 +1550,7 @@ public class StreamsGroupSimulation {
             }
         }
         previousAssignedActive = assignedActive;
+        previousCopies = currentCopies;
     }
 
     /**

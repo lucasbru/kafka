@@ -46,8 +46,16 @@ import java.util.UUID;
  */
 public class SimNativeStreamsMember extends SimStreamsMember {
 
-    /** The heartbeat version, which is the one that supports warm-up tasks. */
-    static final short HEARTBEAT_VERSION = 1;
+    /**
+     * What the member sends about its client: the heartbeat version, its rack id (null if none) and its client tags.
+     * Version 0 is the version of clients that do not support warm-up tasks and do not report their task offsets.
+     */
+    record Client(short heartbeatVersion, String rackId, Map<String, String> clientTags) {
+        static final Client DEFAULT = new Client((short) 1, null, Map.of());
+    }
+
+    /** The status code that only version 1 of the heartbeat supports. */
+    private static final short MISSING_CLIENT_TAGS = 6;
     /** How far a restoring task catches up between two reports of its offsets. */
     static final long RESTORE_PER_REPORT = 4000;
 
@@ -55,6 +63,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     final int rebalanceTimeoutMs;
     final long requestTimeoutMs;
     final SimTopology topology;
+    final Client client;
 
     int memberEpoch;
     int heartbeatIntervalMs;
@@ -84,7 +93,8 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         int rebalanceTimeoutMs,
         long requestTimeoutMs,
         SimTopology topology,
-        Map<TaskId, Long> stateDirectory
+        Map<TaskId, Long> stateDirectory,
+        Client client
     ) {
         super(env, name, processId, instanceId, userEndpoint);
         this.memberId = memberId;
@@ -92,6 +102,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         this.requestTimeoutMs = requestTimeoutMs;
         this.topology = topology;
         this.stateDirectory = stateDirectory;
+        this.client = client;
     }
 
     @Override
@@ -112,7 +123,8 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     @Override
     void start() {
         env.trace(name + " starts with the streams protocol as " + shortId(memberId) + ", process " +
-            processId.toString().substring(0, 4) + (instanceId != null ? ", instance " + instanceId : ""));
+            processId.toString().substring(0, 4) + (instanceId != null ? ", instance " + instanceId : "") +
+            (client.equals(Client.DEFAULT) ? "" : ", " + client));
         scheduleHeartbeat(0);
     }
 
@@ -139,7 +151,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
             ApiKeys.STREAMS_GROUP_HEARTBEAT,
             name + " StreamsGroupHeartbeat epoch " + request.memberEpoch(),
             requestTimeoutMs,
-            (coordinator, node, respond) -> coordinator.streamsGroupHeartbeat(node, HEARTBEAT_VERSION, name, request, respond),
+            (coordinator, node, respond) -> coordinator.streamsGroupHeartbeat(node, client.heartbeatVersion(), name, request, respond),
             response -> { },
             () -> { }
         ));
@@ -194,20 +206,23 @@ public class SimNativeStreamsMember extends SimStreamsMember {
             .setUserEndpoint(new StreamsGroupHeartbeatRequestData.Endpoint()
                 .setHost(userEndpoint.substring(0, userEndpoint.indexOf(':')))
                 .setPort(Integer.parseInt(userEndpoint.substring(userEndpoint.indexOf(':') + 1))))
-            .setClientTags(List.of())
+            .setRackId(client.rackId())
+            .setClientTags(new TreeMap<>(client.clientTags()).entrySet().stream()
+                .map(tag -> new StreamsGroupHeartbeatRequestData.KeyValue().setKey(tag.getKey()).setValue(tag.getValue()))
+                .toList())
             .setActiveTasks(taskIds(ownedActive))
             .setStandbyTasks(taskIds(ownedStandby))
             .setWarmupTasks(taskIds(ownedWarmup));
         if (memberEpoch == 0) request.setTopology(topology.toRequest());
         // The client reports its offsets when they change and at an interval, so a member that restores a task
         // reports at every heartbeat, and the others now and then.
-        if (restoresTasks() || env.rng().nextInt(3) == 0) reportOffsets(request);
+        if (client.heartbeatVersion() >= 1 && (restoresTasks() || env.rng().nextInt(3) == 0)) reportOffsets(request);
         env.send(this, new Request<StreamsGroupHeartbeatResponseData>(
             ApiKeys.STREAMS_GROUP_HEARTBEAT,
             name + " StreamsGroupHeartbeat epoch " + sentEpoch + " active " + ownedActive +
                 (ownedStandby.isEmpty() ? "" : " standby " + ownedStandby) + (ownedWarmup.isEmpty() ? "" : " warmup " + ownedWarmup),
             requestTimeoutMs,
-            (coordinator, node, respond) -> coordinator.streamsGroupHeartbeat(node, HEARTBEAT_VERSION, name, request, respond),
+            (coordinator, node, respond) -> coordinator.streamsGroupHeartbeat(node, client.heartbeatVersion(), name, request, respond),
             response -> onHeartbeatResponse(response, sentEpoch),
             () -> {
                 heartbeatInFlight = false;
@@ -290,6 +305,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
                 }
                 memberEpoch = response.memberEpoch();
                 heartbeatIntervalMs = response.heartbeatIntervalMs();
+                checkSupported(response);
                 if (response.activeTasks() != null) {
                     Set<TaskId> active = tasks(response.activeTasks());
                     Set<TaskId> standby = tasks(response.standbyTasks());
@@ -338,6 +354,19 @@ public class SimNativeStreamsMember extends SimStreamsMember {
                 ownedActive.clear();
                 ownedStandby.clear();
                 ownedWarmup.clear();
+        }
+    }
+
+    /**
+     * A member using version 0 of the heartbeat does not get warm-up tasks or the statuses of version 1.
+     */
+    private void checkSupported(StreamsGroupHeartbeatResponseData response) {
+        if (client.heartbeatVersion() >= 1) return;
+        if (response.warmupTasks() != null && !response.warmupTasks().isEmpty()) {
+            env.violation("unsupported-warmup", name + " uses heartbeat version 0 but gets warm-up tasks " + tasks(response.warmupTasks()));
+        }
+        if (response.status() != null && response.status().stream().anyMatch(status -> status.statusCode() == MISSING_CLIENT_TAGS)) {
+            env.violation("unsupported-status", name + " uses heartbeat version 0 but gets status MISSING_CLIENT_TAGS");
         }
     }
 

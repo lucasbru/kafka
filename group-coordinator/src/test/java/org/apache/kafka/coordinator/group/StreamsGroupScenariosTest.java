@@ -154,4 +154,30 @@ public class StreamsGroupScenariosTest {
         sim.checkConvergenceNow();
         assertEquals(List.of(), sim.violations());
     }
+
+    /**
+     * An instance joins while the source topic is deleted. The offloaded assignor run for the join was scheduled while
+     * the topology was ready, and its target assignment, which moves stateful tasks to the new instance, is installed
+     * after the topology became not ready. The coordinator does not refine target assignments while the topology is
+     * not ready, so the tasks move to the new instance without a warm-up task.
+     */
+    @Test
+    @Disabled("Known issue cold-migration-unready-topology, see StreamsGroupSimulationTest#KNOWN_ISSUES")
+    public void testTargetAssignmentForReadyTopologyAppliedWithoutWarmups() {
+        StreamsGroupSimulation.Params params = StreamsGroupSimulation.Params.scripted(4);
+        params.warmupRefiner = true;
+        params.numWarmupReplicas = 1;
+        params.assignorOffload = true;
+        params.maxAssignorDelayMs = 3000;
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(params);
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.at(10_000, "start instance 1", () -> sim.startInstance(1));
+        sim.at(10_500, "delete input", () -> sim.deleteTopic("input"));
+        sim.at(20_000, "recreate input", () -> sim.createTopic("input", 4));
+        sim.runUntil(90_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
 }
