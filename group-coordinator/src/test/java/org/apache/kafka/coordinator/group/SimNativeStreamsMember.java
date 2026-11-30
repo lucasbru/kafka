@@ -23,7 +23,6 @@ import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.StreamsGroupHeartbeatRequest;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -36,15 +35,21 @@ import java.util.UUID;
  * {@code StreamsGroupHeartbeatRequestManager} and {@code StreamsMembershipManager}: the member heartbeats with its
  * owned active, standby and warm-up tasks, reconciles to the assignment of the heartbeat responses by first revoking
  * the tasks it no longer gets and then adding the new ones, and acknowledges the reconciliation with a heartbeat. It
- * loses its tasks and rejoins at epoch 0 when it is fenced, and leaves the group when it is closed. It sometimes
- * reports the changelog offsets of its tasks, and the offsets of its standby and warm-up tasks grow at each report, so
- * that warm-up tasks catch up.
+ * loses its tasks and rejoins at epoch 0 when it is fenced, and leaves the group when it is closed.
+ * <p>
+ * The member sometimes reports changelog offsets as {@code TaskManager} and {@code DefaultStateUpdater} do: the offsets
+ * of every task whose state its process has on disk, except the active tasks it is running, and the end offsets of the
+ * tasks it restores, i.e. its standby and warm-up tasks and the active tasks it has not restored yet. The state
+ * directory belongs to the process, so it is shared with the other threads of the instance and survives restarts. The
+ * changelogs grow over time ({@link Env#changelogEndOffset()}); a task restores {@link #RESTORE_PER_REPORT} offsets
+ * per report, and an active task runs once it restored up to the end offset.
  */
 public class SimNativeStreamsMember extends SimStreamsMember {
 
     /** The heartbeat version, which is the one that supports warm-up tasks. */
     static final short HEARTBEAT_VERSION = 1;
-    static final long END_OFFSET = 1000;
+    /** How far a restoring task catches up between two reports of its offsets. */
+    static final long RESTORE_PER_REPORT = 4000;
 
     final String memberId;
     final int rebalanceTimeoutMs;
@@ -64,8 +69,10 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     Set<TaskId> targetWarmup = new TreeSet<>(TASK_ORDER);
     long reconciliationId;
     boolean reconciling;
-    /** The changelog offsets of the stateful tasks whose state the member has. */
-    final Map<TaskId, Long> offsets = new HashMap<>();
+    /** The changelog offsets of the stateful tasks whose state the process of the member has on disk. */
+    final Map<TaskId, Long> stateDirectory;
+    /** The stateful active tasks that the member has not restored yet. */
+    final Set<TaskId> restoringActive = new TreeSet<>(TASK_ORDER);
 
     SimNativeStreamsMember(
         Env env,
@@ -76,13 +83,15 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         String userEndpoint,
         int rebalanceTimeoutMs,
         long requestTimeoutMs,
-        SimTopology topology
+        SimTopology topology,
+        Map<TaskId, Long> stateDirectory
     ) {
         super(env, name, processId, instanceId, userEndpoint);
         this.memberId = memberId;
         this.rebalanceTimeoutMs = rebalanceTimeoutMs;
         this.requestTimeoutMs = requestTimeoutMs;
         this.topology = topology;
+        this.stateDirectory = stateDirectory;
     }
 
     @Override
@@ -190,7 +199,9 @@ public class SimNativeStreamsMember extends SimStreamsMember {
             .setStandbyTasks(taskIds(ownedStandby))
             .setWarmupTasks(taskIds(ownedWarmup));
         if (memberEpoch == 0) request.setTopology(topology.toRequest());
-        if (env.rng().nextInt(3) == 0) reportOffsets(request);
+        // The client reports its offsets when they change and at an interval, so a member that restores a task
+        // reports at every heartbeat, and the others now and then.
+        if (restoresTasks() || env.rng().nextInt(3) == 0) reportOffsets(request);
         env.send(this, new Request<StreamsGroupHeartbeatResponseData>(
             ApiKeys.STREAMS_GROUP_HEARTBEAT,
             name + " StreamsGroupHeartbeat epoch " + sentEpoch + " active " + ownedActive +
@@ -207,33 +218,53 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     }
 
     /**
-     * Adds the changelog offsets of the stateful tasks of the member and the end offsets of its active stateful
-     * tasks. The state of standby and warm-up tasks catches up at each report.
+     * Restores the stateful tasks the member restores by one step, and adds the offsets of the state directory and the
+     * end offsets of the restoring tasks to the request.
      */
     private void reportOffsets(StreamsGroupHeartbeatRequestData request) {
+        long end = env.changelogEndOffset();
+        Set<TaskId> restoring = new TreeSet<>(TASK_ORDER);
+        restoring.addAll(restoringActive);
+        restoring.addAll(ownedStandby);
+        restoring.addAll(ownedWarmup);
+        restoring.removeIf(task -> !topology.isStateful(task.subtopology()));
+        for (TaskId task : restoring) {
+            stateDirectory.put(task, Math.min(end, stateDirectory.getOrDefault(task, 0L) + RESTORE_PER_REPORT));
+        }
+        Set<TaskId> running = new TreeSet<>(TASK_ORDER);
+        for (TaskId task : ownedActive) {
+            if (!topology.isStateful(task.subtopology())) continue;
+            if (restoringActive.contains(task) && stateDirectory.get(task) >= end) {
+                restoringActive.remove(task);
+                restoring.remove(task);
+            }
+            if (!restoringActive.contains(task)) {
+                stateDirectory.put(task, end);
+                running.add(task);
+            }
+        }
         List<StreamsGroupHeartbeatRequestData.TaskOffset> taskOffsets = new ArrayList<>();
         List<StreamsGroupHeartbeatRequestData.TaskOffset> endOffsets = new ArrayList<>();
-        for (TaskId task : ownedActive) {
-            if (topology.isStateful(task.subtopology())) offsets.put(task, END_OFFSET);
-        }
-        for (TaskId task : union(ownedStandby, ownedWarmup)) {
-            if (topology.isStateful(task.subtopology())) offsets.merge(task, 400L, (a, b) -> Math.min(END_OFFSET, a + b));
-        }
         Map<TaskId, Long> sorted = new TreeMap<>(TASK_ORDER);
-        sorted.putAll(offsets);
+        sorted.putAll(stateDirectory);
         sorted.forEach((task, offset) -> {
-            taskOffsets.add(new StreamsGroupHeartbeatRequestData.TaskOffset()
-                .setSubtopologyId(String.valueOf(task.subtopology()))
-                .setPartition(task.partition())
-                .setOffset(offset));
-            if (ownedActive.contains(task)) {
-                endOffsets.add(new StreamsGroupHeartbeatRequestData.TaskOffset()
-                    .setSubtopologyId(String.valueOf(task.subtopology()))
-                    .setPartition(task.partition())
-                    .setOffset(END_OFFSET));
-            }
+            if (running.contains(task)) return;
+            taskOffsets.add(taskOffset(task, offset));
+            if (restoring.contains(task)) endOffsets.add(taskOffset(task, end));
         });
         request.setTaskOffsets(taskOffsets).setTaskEndOffsets(endOffsets);
+    }
+
+    private boolean restoresTasks() {
+        return !restoringActive.isEmpty() || ownedStandby.stream().anyMatch(task -> topology.isStateful(task.subtopology())) ||
+            ownedWarmup.stream().anyMatch(task -> topology.isStateful(task.subtopology()));
+    }
+
+    private static StreamsGroupHeartbeatRequestData.TaskOffset taskOffset(TaskId task, long offset) {
+        return new StreamsGroupHeartbeatRequestData.TaskOffset()
+            .setSubtopologyId(String.valueOf(task.subtopology()))
+            .setPartition(task.partition())
+            .setOffset(offset);
     }
 
     private static Set<TaskId> union(Set<TaskId> a, Set<TaskId> b) {
@@ -318,6 +349,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         reconciliationId++;
         reconciling = false;
         ownedActive.clear();
+        restoringActive.clear();
         ownedStandby.clear();
         ownedWarmup.clear();
         targetActive = new TreeSet<>(TASK_ORDER);
@@ -338,12 +370,16 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         env.schedule(env.rng().nextInt(200), name + " revocation", () -> {
             if (id != reconciliationId || !isRunning()) return;
             ownedActive.retainAll(targetActive);
+            restoringActive.retainAll(targetActive);
             ownedStandby.retainAll(targetStandby);
             ownedWarmup.retainAll(targetWarmup);
             env.schedule(env.rng().nextInt(200), name + " assignment", () -> {
                 if (id != reconciliationId || !isRunning()) return;
                 boolean changed = !ownedActive.equals(targetActive) || !ownedStandby.equals(targetStandby) ||
                     !ownedWarmup.equals(targetWarmup);
+                for (TaskId task : targetActive) {
+                    if (!ownedActive.contains(task) && topology.isStateful(task.subtopology())) restoringActive.add(task);
+                }
                 ownedActive.clear();
                 ownedActive.addAll(targetActive);
                 ownedStandby.clear();

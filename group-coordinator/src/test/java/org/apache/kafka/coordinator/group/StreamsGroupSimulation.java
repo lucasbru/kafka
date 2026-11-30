@@ -26,6 +26,7 @@ import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
 import org.apache.kafka.coordinator.group.SimStreamsMember.TaskId;
 import org.apache.kafka.coordinator.group.streams.AssignmentRefinerImpl;
 import org.apache.kafka.coordinator.group.streams.MemberState;
+import org.apache.kafka.coordinator.group.streams.MemberTaskOffsets;
 import org.apache.kafka.coordinator.group.streams.NoOpAssignmentRefiner;
 import org.apache.kafka.coordinator.group.streams.StreamsGroup;
 import org.apache.kafka.coordinator.group.streams.StreamsGroupMember;
@@ -99,6 +100,7 @@ public class StreamsGroupSimulation {
         boolean warmupRefiner;
         int numWarmupReplicas;
         int numStandbyReplicas;
+        long acceptableRecoveryLag = 100;
         int rebalanceTimeoutMs;
         int streamsSessionTimeoutMs;
         int streamsHeartbeatIntervalMs;
@@ -335,6 +337,20 @@ public class StreamsGroupSimulation {
 
     final Set<String> failedLeaves = new HashSet<>();
     private final Set<SimStreamsMember> staleRequestMembers = new HashSet<>();
+    /** The end of the effects of the latest fault, see {@link #fault}. */
+    private long faultEffectsEndMs;
+    /** Since when each task of the configured topology is held by no running member. */
+    private final Map<TaskId, Long> unheldSinceMs = new TreeMap<>(SimStreamsMember.TASK_ORDER);
+    /** The active tasks that the coordinator assigned to each member at the previous step, without those pending revocation. */
+    private Map<String, Set<TaskId>> previousAssignedActive = Map.of();
+    /**
+     * The processes that held a caught-up standby or warm-up copy of each stateful task while the task was assigned to
+     * its current active owner, as reported to the coordinator.
+     */
+    private final Map<TaskId, Set<String>> caughtUpProcesses = new TreeMap<>(SimStreamsMember.TASK_ORDER);
+    private final Map<TaskId, String> activeOwners = new TreeMap<>(SimStreamsMember.TASK_ORDER);
+    /** The stateful tasks whose current active owner reported at some step that it restores the task. */
+    private final Set<TaskId> restoredByOwner = new TreeSet<>(SimStreamsMember.TASK_ORDER);
     private final List<String> violations = new ArrayList<>();
     private final Set<String> reportedViolations = new HashSet<>();
     private final Deque<String> trace = new ArrayDeque<>();
@@ -400,7 +416,7 @@ public class StreamsGroupSimulation {
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_MIN_HEARTBEAT_INTERVAL_MS_CONFIG, 100);
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_NUM_WARMUP_REPLICAS_CONFIG, params.numWarmupReplicas);
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_NUM_STANDBY_REPLICAS_CONFIG, params.numStandbyReplicas);
-        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ACCEPTABLE_RECOVERY_LAG_CONFIG, 100L);
+        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ACCEPTABLE_RECOVERY_LAG_CONFIG, params.acceptableRecoveryLag);
         configs.put(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNMENT_REFINER_CLASS_CONFIG,
             params.warmupRefiner ? AssignmentRefinerImpl.class.getName() : NoOpAssignmentRefiner.class.getName());
         configs.put(GroupCoordinatorConfig.GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, 0);
@@ -459,6 +475,14 @@ public class StreamsGroupSimulation {
 
     void count(String stat) {
         stats.merge(stat, 1, Integer::sum);
+    }
+
+    /**
+     * A fault whose effects last for the given time, e.g. a lost request until the member's request times out. The
+     * bound on how long a task may be held by no member counts from the end of the effects of the latest fault.
+     */
+    void fault(long effectsMs) {
+        faultEffectsEndMs = Math.max(faultEffectsEndMs, time.milliseconds() + effectsMs);
     }
 
     void violation(String kind, String detail) {
@@ -605,6 +629,7 @@ public class StreamsGroupSimulation {
     /** The coordinator moves now; the new leader keeps the uncommitted batches or not. */
     void failover(int node, long electionDelayMs, boolean keepUncommitted) {
         if (coordinator.status() == StreamsSimCoordinator.Status.NONE) return;
+        fault(0);
         coordinator.resign(candidates -> keepUncommitted ? candidates.get(candidates.size() - 1) : candidates.get(0));
         trace("coordinator resigns " + (keepUncommitted ? "keeping" : "dropping") + " the uncommitted batches; node " +
             node + " elected in " + electionDelayMs + " ms");
@@ -654,6 +679,8 @@ public class StreamsGroupSimulation {
         boolean bouncing;
         int incarnation;
         final List<SimStreamsMember> threads = new ArrayList<>();
+        /** The changelog offsets of the tasks whose state the instance has on disk. */
+        final Map<TaskId, Long> stateDirectory = new HashMap<>();
 
         Instance(int index, UUID processId, boolean isStatic) {
             this.index = index;
@@ -699,7 +726,8 @@ public class StreamsGroupSimulation {
      */
     SimStreamsMember newMember(Instance instance, int thread, String instanceId, String endpoint) {
         return new SimNativeStreamsMember(env, memberName("N", instance, thread), new Uuid(rng.nextLong(), rng.nextLong()).toString(),
-            instance.processId, instanceId, endpoint, params.rebalanceTimeoutMs, params.requestTimeoutMs, topology);
+            instance.processId, instanceId, endpoint, params.rebalanceTimeoutMs, params.requestTimeoutMs, topology,
+            instance.stateDirectory);
     }
 
     static String memberName(String prefix, Instance instance, int thread) {
@@ -759,6 +787,7 @@ public class StreamsGroupSimulation {
         workloadTick();
         if (coordinator.status() != StreamsSimCoordinator.Status.NONE && rng.nextDouble() < params.failoverPerSecond) {
             count("fault:failover");
+            fault(0);
             coordinator.resign(candidates -> candidates.get(rng.nextInt(candidates.size())));
             long electionDelay = rng.nextInt(2000);
             int node = rng.nextInt(NUM_BROKERS);
@@ -806,6 +835,7 @@ public class StreamsGroupSimulation {
 
     void updateMetadata(SimMetadata.Update update, String description) {
         count("topic:" + description.substring(0, description.indexOf(' ')));
+        fault(0);
         trace("metadata: " + description + ", topics now " + metadata);
         coordinator.onMetadataUpdate(update.delta(), update.image());
     }
@@ -942,6 +972,11 @@ public class StreamsGroupSimulation {
         }
 
         @Override
+        public long changelogEndOffset() {
+            return now() / 10;
+        }
+
+        @Override
         public int numPartitions() {
             return params.numPartitions;
         }
@@ -1010,6 +1045,7 @@ public class StreamsGroupSimulation {
                 RequestRule rule = it.next();
                 if (rule.instance() == instanceOf(member) && rule.apiKey() == f.request.apiKey() && rule.matches().test(f.request)) {
                     it.remove();
+                    fault(Math.max(rule.delayMs(), params.requestTimeoutMs));
                     if (rule.loseResponse()) {
                         trace(f.request.description() + " will lose its response");
                         f.loseResponse = true;
@@ -1035,11 +1071,13 @@ public class StreamsGroupSimulation {
             if (chaos && !scripted) {
                 if (rng.nextDouble() < params.lostRequest) {
                     count("fault:lost-request");
+                    fault(params.requestTimeoutMs);
                     trace(f.request.description() + " is lost");
                     return;
                 }
                 if (rng.nextDouble() < params.lostResponse) {
                     count("fault:lost-response");
+                    fault(params.requestTimeoutMs);
                     f.loseResponse = true;
                 }
             }
@@ -1125,8 +1163,16 @@ public class StreamsGroupSimulation {
     private long networkDelayMs() {
         if (scripted) return 1;
         if (chaos) {
-            if (rng.nextDouble() < params.verySlowNetwork) return params.requestTimeoutMs + rng.nextInt(10_000);
-            if (rng.nextDouble() < params.slowNetwork) return 50 + rng.nextInt(1000);
+            if (rng.nextDouble() < params.verySlowNetwork) {
+                long delayMs = params.requestTimeoutMs + rng.nextInt(10_000);
+                fault(delayMs);
+                return delayMs;
+            }
+            if (rng.nextDouble() < params.slowNetwork) {
+                long delayMs = 50 + rng.nextInt(1000);
+                fault(delayMs);
+                return delayMs;
+            }
         }
         return 1 + rng.nextInt(3);
     }
@@ -1144,7 +1190,11 @@ public class StreamsGroupSimulation {
         @Override
         public long replicationDelayMs() {
             if (scripted) return 1;
-            if (chaos && rng.nextDouble() < params.slowReplication) return 1000 + rng.nextInt(8000);
+            if (chaos && rng.nextDouble() < params.slowReplication) {
+                long delayMs = 1000 + rng.nextInt(8000);
+                fault(delayMs);
+                return delayMs;
+            }
             return 1 + rng.nextInt(10);
         }
 
@@ -1171,6 +1221,7 @@ public class StreamsGroupSimulation {
             } else {
                 fail = chaos && rng.nextDouble() < params.appendFailure;
                 if (fail) count("fault:append-failure");
+                if (fail) fault(0);
             }
             if (fail) {
                 trace("coordinator append fails for " + description);
@@ -1313,6 +1364,7 @@ public class StreamsGroupSimulation {
         Optional<Group> group = coordinator.group();
         group.ifPresent(this::checkGroup);
         checkClients(group);
+        checkTasksHeld(group);
     }
 
     /**
@@ -1366,6 +1418,7 @@ public class StreamsGroupSimulation {
                 }
             });
         }
+        checkTaskMovements(group);
         activeByProcess.forEach((process, active) -> {
             Set<TaskId> both = new TreeSet<>(SimStreamsMember.TASK_ORDER);
             both.addAll(active);
@@ -1374,6 +1427,126 @@ public class StreamsGroupSimulation {
                 violation("process-double-role", "process " + process.substring(0, 4) + " has " + both + " both as active and as standby or warm-up");
             }
         });
+    }
+
+    /**
+     * Whether the member reported to the coordinator that it restored the task to within the acceptable recovery lag.
+     */
+    private boolean reportedCaughtUp(StreamsGroup group, String memberId, TaskId task) {
+        MemberTaskOffsets offsets = group.taskOffsets(memberId);
+        Long offset = offsets.taskOffsets().getOrDefault(String.valueOf(task.subtopology()), Map.of()).get(task.partition());
+        Long end = offsets.taskEndOffsets().getOrDefault(String.valueOf(task.subtopology()), Map.of()).get(task.partition());
+        return offset != null && end != null && end - offset <= params.acceptableRecoveryLag;
+    }
+
+    /**
+     * Whether the member reported to the coordinator that it restores the active task, and is not caught up yet.
+     */
+    private boolean reportedRestoring(StreamsGroup group, String memberId, TaskId task) {
+        MemberTaskOffsets offsets = group.taskOffsets(memberId);
+        return offsets.taskOffsets().getOrDefault(String.valueOf(task.subtopology()), Map.of()).containsKey(task.partition()) &&
+            !reportedCaughtUp(group, memberId, task);
+    }
+
+    /**
+     * With warm-up tasks, a stateful active task that its owner runs is taken away from it only for a member whose
+     * process has caught up on the task's state. The coordinator starts to take a task away from its owner by moving
+     * it to the owner's tasks pending revocation, for the owner in the target assignment. The documented exceptions
+     * are moves while the topology is not ready, which the coordinator does not refine, moves within a process, a
+     * new owner that does not report its restore progress (heartbeat version 0), and an owner that has not restored
+     * the task yet. Since the coordinator decides the move before the owner learns of
+     * it, a caught-up copy counts, and the owner counts as restoring, if it was reported at any step since the owner
+     * got the task.
+     */
+    private void checkTaskMovements(StreamsGroup group) {
+        Map<String, Set<TaskId>> assignedActive = new HashMap<>();
+        group.members().values().forEach(m -> assignedActive.put(m.memberId(), activeTasks(m.assignedTasks())));
+        assignedActive.forEach((memberId, tasks) -> tasks.forEach(task -> {
+            if (!memberId.equals(activeOwners.put(task, memberId))) {
+                caughtUpProcesses.remove(task);
+                restoredByOwner.remove(task);
+            }
+            if (reportedRestoring(group, memberId, task)) restoredByOwner.add(task);
+        }));
+        for (StreamsGroupMember member : group.members().values()) {
+            Set<TaskId> copies = tasks(member.assignedTasks().standbyTasks());
+            copies.addAll(tasks(member.assignedTasks().warmupTasks()));
+            for (TaskId task : copies) {
+                if (topology.isStateful(task.subtopology()) && reportedCaughtUp(group, member.memberId(), task)) {
+                    caughtUpProcesses.computeIfAbsent(task, __ -> new TreeSet<>()).add(member.processId());
+                }
+            }
+        }
+        if (params.warmupRefiner && params.numWarmupReplicas > 0) {
+            Map<TaskId, String> targetOwners = new TreeMap<>(SimStreamsMember.TASK_ORDER);
+            group.targetAssignment().forEach((memberId, target) -> tasks(target.activeTasks()).forEach(task -> targetOwners.put(task, memberId)));
+            for (StreamsGroupMember owner : group.members().values()) {
+                Set<TaskId> revoking = activeTasks(owner.tasksPendingRevocation());
+                revoking.retainAll(previousAssignedActive.getOrDefault(owner.memberId(), Set.of()));
+                for (TaskId task : revoking) {
+                    if (!topology.isStateful(task.subtopology())) continue;
+                    StreamsGroupMember newOwner = Optional.ofNullable(targetOwners.get(task)).map(id -> group.members().get(id)).orElse(null);
+                    if (newOwner == null || restoredByOwner.contains(task) || reportedRestoring(group, owner.memberId(), task)) continue;
+                    if (!group.configuredTopology().map(ConfiguredTopology::isReady).orElse(false)) {
+                        count("migration:topology-not-ready");
+                    } else if (newOwner.processId().equals(owner.processId())) {
+                        count("migration:same-process");
+                    } else if (group.heartbeatVersions().getOrDefault(newOwner.memberId(), 1) == 0) {
+                        count("migration:version-0");
+                    } else if (caughtUpProcesses.getOrDefault(task, Set.of()).contains(newOwner.processId())) {
+                        count("migration:warm");
+                    } else {
+                        violation("cold-migration", task + " is taken away from " + nameOf(owner.memberId()) + ", which runs it, for " +
+                            nameOf(newOwner.memberId()) + ", whose process did not report a caught-up copy; caught up on " +
+                            caughtUpProcesses.getOrDefault(task, Set.of()) + " at group epoch " + group.groupEpoch());
+                    }
+                }
+            }
+        }
+        previousAssignedActive = assignedActive;
+    }
+
+    /**
+     * The longest time a task of the configured topology may be held by no running member after the effects of the
+     * latest fault ended: a session timeout for a member that is gone, the rebalance timeout of the owner revoking it,
+     * the downtime of a static member, the delays of the assignment, and a few heartbeats.
+     */
+    long unheldBoundMs() {
+        return params.streamsSessionTimeoutMs + params.rebalanceTimeoutMs + 2L * params.requestTimeoutMs + params.maxDowntimeMs +
+            params.assignmentIntervalMs + (params.assignorOffload ? params.maxAssignorDelayMs : 0) + params.initialRebalanceDelayMs +
+            3L * params.streamsHeartbeatIntervalMs + 5000;
+    }
+
+    /**
+     * Every task of the configured topology of the streams group is held by a running member within
+     * {@link #unheldBoundMs()} after the effects of the latest fault ended. The time while the coordinator is not
+     * active, the topology is not ready, no member runs, or the group has a member whose leave failed counts as a
+     * fault.
+     */
+    private void checkTasksHeld(Optional<Group> group) {
+        Optional<Set<TaskId>> configured = group.filter(g -> g instanceof StreamsGroup)
+            .flatMap(g -> configuredTasks((StreamsGroup) g)).map(StreamsGroupSimulation::allTasks);
+        List<SimStreamsMember> running = running();
+        // A member whose leave failed to be written keeps its tasks until the end (failed-leave-ghost).
+        boolean ghost = group.isPresent() && failedLeaves.stream().anyMatch(id -> hasMember(group.get(), id));
+        if (coordinator.status() != StreamsSimCoordinator.Status.ACTIVE || configured.isEmpty() || running.isEmpty() || ghost) {
+            fault(0);
+            unheldSinceMs.clear();
+            return;
+        }
+        Set<TaskId> held = new TreeSet<>(SimStreamsMember.TASK_ORDER);
+        running.forEach(m -> held.addAll(m.ownedActive));
+        unheldSinceMs.keySet().retainAll(configured.get());
+        unheldSinceMs.keySet().removeAll(held);
+        long nowMs = time.milliseconds();
+        for (TaskId task : configured.get()) {
+            if (held.contains(task)) continue;
+            long sinceMs = Math.max(unheldSinceMs.computeIfAbsent(task, __ -> nowMs), faultEffectsEndMs);
+            if (nowMs - sinceMs > unheldBoundMs()) {
+                violation("task-unheld", task + " is held by no running member since " + (sinceMs - startMs) + " ms");
+                unheldSinceMs.put(task, nowMs);
+            }
+        }
     }
 
     /**
@@ -1503,6 +1676,7 @@ public class StreamsGroupSimulation {
         if (streamsGroup.groupEpoch() != streamsGroup.assignmentEpoch()) {
             violation("convergence", "group epoch " + streamsGroup.groupEpoch() + " but assignment epoch " + streamsGroup.assignmentEpoch());
         }
+        int violationsBefore = violations.size();
         for (SimStreamsMember member : running) {
             StreamsGroupMember m = streamsGroup.members().get(member.memberId());
             if (m == null) continue;
@@ -1516,6 +1690,35 @@ public class StreamsGroupSimulation {
                     streamsGroup.targetAssignment().get(m.memberId()) + " group epoch " + streamsGroup.groupEpoch());
             }
         }
+        if (violations.size() == violationsBefore) checkStandbyPlacement(streamsGroup);
+    }
+
+    /**
+     * After convergence, every stateful active task has {@code num.standby.replicas} standby tasks, or one on every
+     * other process if there are fewer, on processes other than the one of the active task and of each other.
+     */
+    private void checkStandbyPlacement(StreamsGroup group) {
+        Set<String> processes = new TreeSet<>();
+        group.members().values().forEach(m -> processes.add(m.processId()));
+        int expected = Math.min(params.numStandbyReplicas, processes.size() - 1);
+        if (expected > 0) count("standby-placement-checked");
+        Map<TaskId, String> activeProcess = new TreeMap<>(SimStreamsMember.TASK_ORDER);
+        Map<TaskId, List<String>> standbyProcesses = new TreeMap<>(SimStreamsMember.TASK_ORDER);
+        for (StreamsGroupMember m : group.members().values()) {
+            activeTasks(m.assignedTasks()).forEach(task -> activeProcess.put(task, m.processId()));
+            tasks(m.assignedTasks().standbyTasks()).forEach(task ->
+                standbyProcesses.computeIfAbsent(task, __ -> new ArrayList<>()).add(m.processId()));
+        }
+        activeProcess.forEach((task, process) -> {
+            if (!topology.isStateful(task.subtopology())) return;
+            List<String> standbys = standbyProcesses.getOrDefault(task, List.of());
+            Set<String> distinct = new TreeSet<>(standbys);
+            distinct.remove(process);
+            if (distinct.size() < expected || standbys.size() != new TreeSet<>(standbys).size() || standbys.contains(process)) {
+                violation("standby-placement", task + " is active on process " + process.substring(0, 4) + " with standby tasks on " +
+                    standbys.stream().map(p -> p.substring(0, 4)).toList() + ", but needs " + expected + " on other processes");
+            }
+        });
     }
 
     /**

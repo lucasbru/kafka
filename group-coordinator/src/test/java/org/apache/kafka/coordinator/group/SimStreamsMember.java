@@ -79,6 +79,12 @@ public abstract class SimStreamsMember {
          */
         <R> void send(SimStreamsMember member, Request<R> request);
 
+        /**
+         * The end offset of the changelog partitions of the stateful tasks, which grows with the time since the start
+         * of the simulation.
+         */
+        long changelogEndOffset();
+
         /** The number of partitions of the input topic of the default topology. */
         int numPartitions();
 
