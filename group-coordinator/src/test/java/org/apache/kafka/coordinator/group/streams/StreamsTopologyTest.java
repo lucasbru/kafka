@@ -42,6 +42,7 @@ import static org.apache.kafka.common.utils.Utils.mkEntry;
 import static org.apache.kafka.common.utils.Utils.mkMap;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -99,6 +100,54 @@ public class StreamsTopologyTest {
         );
 
         assertEquals(expectedTopics, topology.requiredTopics());
+    }
+
+    @Test
+    public void topologyWithoutRegexesHasNoRegexes() {
+        StreamsTopology topology = new StreamsTopology(1, mkMap(mkEntry(SUBTOPOLOGY_ID_2, mkSubtopology2())));
+
+        assertFalse(topology.hasSourceTopicRegexes());
+        assertEquals(Set.of(), topology.sourceTopicRegexes());
+        assertSame(topology, topology.withResolvedSourceTopics(regex -> Set.of("ignored")));
+    }
+
+    @Test
+    public void requiredTopicsShouldIncludeTopicsOfRegexes() {
+        StreamsTopology topology = mkRegexTopology();
+
+        assertTrue(topology.hasSourceTopicRegexes());
+        assertEquals(Set.of("a-.*", "b-.*"), topology.sourceTopicRegexes());
+        assertEquals(
+            Set.of(SOURCE_TOPIC_1, REPARTITION_TOPIC_1, CHANGELOG_TOPIC_1, "a-1", "b-1", "b-2"),
+            topology.requiredTopics(regex -> regex.equals("a-.*") ? Set.of("a-1") : Set.of("b-1", "b-2")));
+        // Regexes without a resolution contribute nothing.
+        assertEquals(Set.of(SOURCE_TOPIC_1, REPARTITION_TOPIC_1, CHANGELOG_TOPIC_1), topology.requiredTopics(regex -> Set.of()));
+    }
+
+    @Test
+    public void withResolvedSourceTopicsShouldAppendTopicsAndTranslateCopartitionGroups() {
+        StreamsTopology resolved = mkRegexTopology().withResolvedSourceTopics(
+            regex -> regex.equals("a-.*") ? Set.of("a-2", "a-1") : Set.of("b-1", SOURCE_TOPIC_1));
+
+        Subtopology subtopology = resolved.subtopologies().get(SUBTOPOLOGY_ID_1);
+        // The topic named explicitly is not added twice, new topics are added in sorted order per expression.
+        assertEquals(List.of(SOURCE_TOPIC_1, "a-1", "a-2", "b-1"), subtopology.sourceTopics());
+        assertEquals(List.of("a-.*", "b-.*"), subtopology.sourceTopicRegex());
+        assertEquals(1, subtopology.copartitionGroups().size());
+        assertEquals(List.of((short) 0, (short) 1, (short) 2), subtopology.copartitionGroups().get(0).sourceTopics());
+        assertEquals(List.of(), subtopology.copartitionGroups().get(0).sourceTopicRegex());
+    }
+
+    @Test
+    public void withResolvedSourceTopicsShouldNotMutateOriginalAndShouldIgnoreInternalTopics() {
+        StreamsTopology original = mkRegexTopology();
+
+        StreamsTopology resolved = original.withResolvedSourceTopics(regex -> Set.of(REPARTITION_TOPIC_1, CHANGELOG_TOPIC_1));
+
+        assertEquals(List.of(SOURCE_TOPIC_1), original.subtopologies().get(SUBTOPOLOGY_ID_1).sourceTopics());
+        assertEquals(List.of((short) 0), original.subtopologies().get(SUBTOPOLOGY_ID_1).copartitionGroups().get(0).sourceTopics());
+        assertEquals(List.of((short) 0), original.subtopologies().get(SUBTOPOLOGY_ID_1).copartitionGroups().get(0).sourceTopicRegex());
+        assertEquals(List.of(SOURCE_TOPIC_1), resolved.subtopologies().get(SUBTOPOLOGY_ID_1).sourceTopics());
     }
 
     @Test
@@ -544,6 +593,22 @@ public class StreamsTopologyTest {
             UnsupportedOperationException.class,
             () -> topology.sourceTopicMap().put("test-topic", mkSubtopology1())
         );
+    }
+
+    // A subtopology with one explicit source topic and two regular expressions. Its only copartition group contains the
+    // explicit topic and the first regular expression.
+    private StreamsTopology mkRegexTopology() {
+        Subtopology subtopology = new Subtopology()
+            .setSubtopologyId(SUBTOPOLOGY_ID_1)
+            .setSourceTopics(List.of(SOURCE_TOPIC_1))
+            .setSourceTopicRegex(List.of("a-.*", "b-.*"))
+            .setRepartitionSourceTopics(List.of(new TopicInfo().setName(REPARTITION_TOPIC_1)))
+            .setStateChangelogTopics(List.of(new TopicInfo().setName(CHANGELOG_TOPIC_1)))
+            .setCopartitionGroups(List.of(
+                new StreamsGroupTopologyValue.CopartitionGroup()
+                    .setSourceTopics(List.of((short) 0))
+                    .setSourceTopicRegex(List.of((short) 0))));
+        return new StreamsTopology(1, mkMap(mkEntry(SUBTOPOLOGY_ID_1, subtopology)));
     }
 
     private Subtopology mkSubtopology1() {

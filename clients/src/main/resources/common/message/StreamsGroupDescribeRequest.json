@@ -19,7 +19,8 @@
   "listeners": ["broker"],
   "name": "StreamsGroupDescribeRequest",
   // Version 1 adds IncludeTopologyDescription (KIP-1331).
-  "validVersions": "0-1",
+  // Version 2 has no request changes; it makes the response report the source topic regular expressions.
+  "validVersions": "0-2",
   "flexibleVersions": "0+",
   "headerVersions": {
     "0+": "2"

@@ -4066,7 +4066,20 @@ public class RequestResponseTest {
     }
 
     private AbstractRequest createStreamsGroupHeartbeatRequest(final short version) {
-        return new StreamsGroupHeartbeatRequest.Builder(new StreamsGroupHeartbeatRequestData()).build(version);
+        StreamsGroupHeartbeatRequestData data = new StreamsGroupHeartbeatRequestData()
+            .setTopology(new StreamsGroupHeartbeatRequestData.Topology()
+                .setEpoch(1)
+                .setSubtopologies(List.of(new StreamsGroupHeartbeatRequestData.Subtopology()
+                    .setSubtopologyId("0")
+                    .setSourceTopics(List.of("input"))
+                    .setSourceTopicRegex(List.of("regex-.*"))
+                    .setCopartitionGroups(List.of(new StreamsGroupHeartbeatRequestData.CopartitionGroup()
+                        .setSourceTopics(List.of((short) 0))
+                        .setSourceTopicRegex(List.of((short) 0)))))));
+        if (version >= 2) {
+            data.setResolvedSourceTopicsHash(42L);
+        }
+        return new StreamsGroupHeartbeatRequest.Builder(data).build(version);
     }
 
     private AbstractResponse createStreamsGroupDescribeResponse(final short version) {
@@ -4080,6 +4093,14 @@ public class RequestResponseTest {
                 .setAssignmentEpoch(0)
                 .setMembers(new ArrayList<>(0))
                 .setTopology(null);
+        if (version >= 2) {
+            group.setTopology(new StreamsGroupDescribeResponseData.Topology()
+                .setEpoch(1)
+                .setSubtopologies(List.of(new StreamsGroupDescribeResponseData.Subtopology()
+                    .setSubtopologyId("0")
+                    .setSourceTopics(List.of("regex-1"))
+                    .setSourceTopicRegex(List.of("regex-.*")))));
+        }
         if (version >= 1) {
             group.setTopologyDescription(new StreamsGroupDescribeResponseData.TopologyDescription()
                 .setSubtopologies(new ArrayList<>(0))
@@ -4113,6 +4134,14 @@ public class RequestResponseTest {
         StreamsGroupHeartbeatResponseData data = new StreamsGroupHeartbeatResponseData();
         if (version >= 1) {
             data.setTopologyDescriptionRequired(true);
+        }
+        if (version >= 2) {
+            data.setResolvedSourceTopicsHash(42L);
+            data.setResolvedSourceTopics(List.of(new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
+                .setSubtopologyId("0")
+                .setTopics(List.of(new StreamsGroupHeartbeatResponseData.TopicPartitionCount()
+                    .setTopic("regex-1")
+                    .setNumPartitions(3)))));
         }
         return new StreamsGroupHeartbeatResponse(data);
     }

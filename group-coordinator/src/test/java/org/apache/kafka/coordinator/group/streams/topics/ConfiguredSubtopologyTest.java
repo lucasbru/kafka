@@ -118,4 +118,23 @@ public class ConfiguredSubtopologyTest {
         assertEquals(List.of(topicInfo), subtopology.stateChangelogTopics());
     }
 
+    @Test
+    public void testAsStreamsGroupDescribeSubtopologyReportsSortedRegexes() {
+        ConfiguredSubtopology configuredSubtopology = new ConfiguredSubtopology(
+            1, Set.of("a1", "b1"), Map.of(), Set.of(), Map.of(), Set.of("b.*", "a.*"));
+
+        StreamsGroupDescribeResponseData.Subtopology subtopology = configuredSubtopology.asStreamsGroupDescribeSubtopology("0");
+
+        assertEquals(List.of("a1", "b1"), subtopology.sourceTopics());
+        assertEquals(List.of("a.*", "b.*"), subtopology.sourceTopicRegex());
+    }
+
+    @Test
+    public void testAsStreamsGroupDescribeSubtopologyWithoutRegexes() {
+        ConfiguredSubtopology configuredSubtopology = new ConfiguredSubtopology(
+            1, Set.of("a1"), Map.of(), Set.of(), Map.of());
+
+        assertEquals(List.of(), configuredSubtopology.asStreamsGroupDescribeSubtopology("0").sourceTopicRegex());
+    }
+
 }

@@ -73,6 +73,7 @@ public record ConfiguredSubtopology(int numberOfTasks,
         return new StreamsGroupDescribeResponseData.Subtopology()
             .setSubtopologyId(subtopologyId)
             .setSourceTopics(sourceTopics.stream().sorted().toList())
+            .setSourceTopicRegex(sourceTopicRegexes.stream().sorted().toList())
             .setRepartitionSinkTopics(repartitionSinkTopics.stream().sorted().toList())
             .setRepartitionSourceTopics(repartitionSourceTopics.values().stream()
                 .map(ConfiguredInternalTopic::asStreamsGroupDescribeTopicInfo)

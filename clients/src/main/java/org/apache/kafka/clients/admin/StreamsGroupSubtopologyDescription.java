@@ -33,6 +33,7 @@ public class StreamsGroupSubtopologyDescription {
 
     private final String subtopologyId;
     private final List<String> sourceTopics;
+    private final List<String> sourceTopicRegexes;
     private final List<String> repartitionSinkTopics;
     private final Map<String, TopicInfo> stateChangelogTopics;
     private final Map<String, TopicInfo> repartitionSourceTopics;
@@ -44,8 +45,20 @@ public class StreamsGroupSubtopologyDescription {
         final Map<String, TopicInfo> stateChangelogTopics,
         final Map<String, TopicInfo> repartitionSourceTopics
     ) {
+        this(subtopologyId, sourceTopics, List.of(), repartitionSinkTopics, stateChangelogTopics, repartitionSourceTopics);
+    }
+
+    public StreamsGroupSubtopologyDescription(
+        final String subtopologyId,
+        final List<String> sourceTopics,
+        final List<String> sourceTopicRegexes,
+        final List<String> repartitionSinkTopics,
+        final Map<String, TopicInfo> stateChangelogTopics,
+        final Map<String, TopicInfo> repartitionSourceTopics
+    ) {
         this.subtopologyId = Objects.requireNonNull(subtopologyId, "subtopologyId must be non-null");
         this.sourceTopics = Objects.requireNonNull(sourceTopics, "sourceTopics must be non-null");
+        this.sourceTopicRegexes = Objects.requireNonNull(sourceTopicRegexes, "sourceTopicRegexes must be non-null");
         this.repartitionSinkTopics = Objects.requireNonNull(repartitionSinkTopics, "repartitionSinkTopics must be non-null");
         this.stateChangelogTopics = Objects.requireNonNull(stateChangelogTopics, "stateChangelogTopics must be non-null");
         this.repartitionSourceTopics = Objects.requireNonNull(repartitionSourceTopics, "repartitionSourceTopics must be non-null");
@@ -59,10 +72,19 @@ public class StreamsGroupSubtopologyDescription {
     }
 
     /**
-     * The topics the topology reads from.
+     * The topics the subtopology reads from. For a subtopology that subscribes with regular expressions, this includes
+     * the topics that the expressions currently resolve to.
      */
     public List<String> sourceTopics() {
         return List.copyOf(sourceTopics);
+    }
+
+    /**
+     * The regular expressions the subtopology reads from. Empty if the subtopology subscribes to topics by name only, or
+     * if the broker is too old to report them.
+     */
+    public List<String> sourceTopicRegexes() {
+        return List.copyOf(sourceTopicRegexes);
     }
 
     /**
@@ -97,6 +119,7 @@ public class StreamsGroupSubtopologyDescription {
         final StreamsGroupSubtopologyDescription that = (StreamsGroupSubtopologyDescription) o;
         return Objects.equals(subtopologyId, that.subtopologyId)
             && Objects.equals(sourceTopics, that.sourceTopics)
+            && Objects.equals(sourceTopicRegexes, that.sourceTopicRegexes)
             && Objects.equals(repartitionSinkTopics, that.repartitionSinkTopics)
             && Objects.equals(stateChangelogTopics, that.stateChangelogTopics)
             && Objects.equals(repartitionSourceTopics, that.repartitionSourceTopics);
@@ -107,6 +130,7 @@ public class StreamsGroupSubtopologyDescription {
         return Objects.hash(
             subtopologyId,
             sourceTopics,
+            sourceTopicRegexes,
             repartitionSinkTopics,
             stateChangelogTopics,
             repartitionSourceTopics
@@ -118,6 +142,7 @@ public class StreamsGroupSubtopologyDescription {
         return "(" +
             "subtopologyId='" + subtopologyId + '\'' +
             ", sourceTopics=" + sourceTopics +
+            ", sourceTopicRegexes=" + sourceTopicRegexes +
             ", repartitionSinkTopics=" + repartitionSinkTopics +
             ", stateChangelogTopics=" + stateChangelogTopics +
             ", repartitionSourceTopics=" + repartitionSourceTopics +

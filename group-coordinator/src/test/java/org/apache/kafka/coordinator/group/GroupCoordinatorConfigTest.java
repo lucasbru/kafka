@@ -532,6 +532,7 @@ public class GroupCoordinatorConfigTest {
         configs.put(GroupCoordinatorConfig.CONSUMER_GROUP_MAX_ASSIGNMENT_INTERVAL_MS_CONFIG, 600);
         configs.put(GroupCoordinatorConfig.CONSUMER_GROUP_ASSIGNOR_OFFLOAD_ENABLE_CONFIG, false);
         configs.put(GroupCoordinatorConfig.CONSUMER_GROUP_REGEX_REFRESH_INTERVAL_MS_CONFIG, 15 * 60 * 1000);
+        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_CONFIG, 20 * 1000);
         configs.put(GroupCoordinatorConfig.SHARE_GROUP_ASSIGNMENT_INTERVAL_MS_CONFIG, 250);
         configs.put(GroupCoordinatorConfig.SHARE_GROUP_MIN_ASSIGNMENT_INTERVAL_MS_CONFIG, 150);
         configs.put(GroupCoordinatorConfig.SHARE_GROUP_MAX_ASSIGNMENT_INTERVAL_MS_CONFIG, 350);
@@ -576,6 +577,7 @@ public class GroupCoordinatorConfigTest {
         assertEquals(600, config.consumerGroupMaxAssignmentIntervalMs());
         assertEquals(false, config.consumerGroupAssignorOffloadEnable());
         assertEquals(15 * 60 * 1000, config.consumerGroupRegexRefreshIntervalMs());
+        assertEquals(20 * 1000, config.streamsGroupRegexRefreshIntervalMs());
         assertEquals(250, config.shareGroupAssignmentIntervalMs());
         assertEquals(150, config.shareGroupMinAssignmentIntervalMs());
         assertEquals(350, config.shareGroupMaxAssignmentIntervalMs());
@@ -1346,6 +1348,17 @@ public class GroupCoordinatorConfigTest {
 
         @Override
         public void close() { }
+    }
+
+    @Test
+    public void testStreamsGroupRegexRefreshIntervalDefaultAndMinimum() {
+        assertEquals(
+            GroupCoordinatorConfig.STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_DEFAULT,
+            createConfig(Map.of()).streamsGroupRegexRefreshIntervalMs());
+
+        Map<String, Object> configs = new HashMap<>();
+        configs.put(GroupCoordinatorConfig.STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_CONFIG, 9 * 1000);
+        assertThrows(ConfigException.class, () -> createConfig(configs));
     }
 
     public static GroupCoordinatorConfig createConfig(Map<String, Object> configs) {

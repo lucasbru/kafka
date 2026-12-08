@@ -203,6 +203,7 @@ public class DescribeStreamsGroupsHandler extends AdminApiHandler.Batched<Coordi
             subtopologyDescriptions.add(new StreamsGroupSubtopologyDescription(
                 subtopology.subtopologyId(),
                 subtopology.sourceTopics(),
+                subtopology.sourceTopicRegex(),
                 subtopology.repartitionSinkTopics(),
                 convertTopicInfos(subtopology.stateChangelogTopics()),
                 convertTopicInfos(subtopology.repartitionSourceTopics())

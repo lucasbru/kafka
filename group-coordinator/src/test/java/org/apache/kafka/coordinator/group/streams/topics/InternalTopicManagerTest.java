@@ -26,6 +26,7 @@ import org.apache.kafka.coordinator.common.runtime.KRaftCoordinatorMetadataImage
 import org.apache.kafka.coordinator.common.runtime.MetadataImageBuilder;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue.Subtopology;
+import org.apache.kafka.coordinator.group.modern.consumer.ResolvedRegularExpression;
 import org.apache.kafka.coordinator.group.streams.StreamsTopology;
 import org.apache.kafka.image.MetadataImage;
 
@@ -72,6 +73,107 @@ class InternalTopicManagerTest {
         assertTrue(configuredTopology.topicConfigurationException().isPresent());
         assertEquals(Status.MISSING_SOURCE_TOPICS, configuredTopology.topicConfigurationException().get().status());
         assertEquals(String.format("Source topics %s are missing.", SOURCE_TOPIC_2), configuredTopology.topicConfigurationException().get().getMessage());
+    }
+
+    @Test
+    void testConfigureTopicsWaitsForUnresolvedRegularExpression() {
+        MetadataImage metadataImage = new MetadataImageBuilder()
+            .addTopic(Uuid.randomUuid(), "input-1", 2)
+            .build();
+
+        ConfiguredTopology configuredTopology = configureRegexTopology(metadataImage, Map.of());
+
+        assertEquals(Optional.empty(), configuredTopology.subtopologies());
+        assertEquals(Status.MISSING_SOURCE_TOPICS, configuredTopology.topicConfigurationException().get().status());
+        assertEquals("Regular expressions input-.* are not resolved yet.", configuredTopology.topicConfigurationException().get().getMessage());
+    }
+
+    @Test
+    void testConfigureTopicsFailsWhenRegularExpressionMatchesNoExistingTopic() {
+        MetadataImage metadataImage = new MetadataImageBuilder()
+            .addTopic(Uuid.randomUuid(), "input-1", 2)
+            .build();
+
+        // The resolution is stale: the only topic that it names has been deleted since.
+        ConfiguredTopology configuredTopology = configureRegexTopology(
+            metadataImage, Map.of("input-.*", resolved("input-deleted")));
+
+        assertEquals(Optional.empty(), configuredTopology.subtopologies());
+        assertEquals(Status.MISSING_SOURCE_TOPICS, configuredTopology.topicConfigurationException().get().status());
+        assertEquals("Regular expressions input-.* do not match any topic.", configuredTopology.topicConfigurationException().get().getMessage());
+    }
+
+    @Test
+    void testConfigureTopicsUsesTopicsOfResolvedRegularExpression() {
+        MetadataImage metadataImage = new MetadataImageBuilder()
+            .addTopic(Uuid.randomUuid(), "input-1", 2)
+            .addTopic(Uuid.randomUuid(), "input-2", 2)
+            .addTopic(Uuid.randomUuid(), "unrelated", 5)
+            .build();
+
+        ConfiguredTopology configuredTopology = configureRegexTopology(
+            metadataImage, Map.of("input-.*", resolved("input-1", "input-2")));
+
+        assertEquals(Optional.empty(), configuredTopology.topicConfigurationException());
+        ConfiguredSubtopology subtopology = configuredTopology.subtopologies().get().get(SUBTOPOLOGY_1);
+        assertEquals(Set.of("input-1", "input-2", "explicit"), subtopology.sourceTopics());
+        assertEquals(Set.of("input-.*"), subtopology.sourceTopicRegexes());
+        assertEquals(2, subtopology.numberOfTasks());
+    }
+
+    @Test
+    void testConfigureTopicsIgnoresResolvedTopicsThatNoLongerExist() {
+        MetadataImage metadataImage = new MetadataImageBuilder()
+            .addTopic(Uuid.randomUuid(), "input-1", 2)
+            .build();
+
+        ConfiguredTopology configuredTopology = configureRegexTopology(
+            metadataImage, Map.of("input-.*", resolved("input-1", "input-deleted")));
+
+        assertEquals(Optional.empty(), configuredTopology.topicConfigurationException());
+        assertEquals(
+            Set.of("input-1", "explicit"),
+            configuredTopology.subtopologies().get().get(SUBTOPOLOGY_1).sourceTopics());
+    }
+
+    @Test
+    void testConfigureTopicsFailsOnTopicThatIsSourceOfTwoSubtopologies() {
+        MetadataImage metadataImage = new MetadataImageBuilder()
+            .addTopic(Uuid.randomUuid(), "input-1", 2)
+            .addTopic(Uuid.randomUuid(), "explicit", 2)
+            .build();
+        StreamsTopology topology = new StreamsTopology(1, Map.of(
+            SUBTOPOLOGY_1, new Subtopology()
+                .setSubtopologyId(SUBTOPOLOGY_1)
+                .setSourceTopicRegex(List.of("input-.*")),
+            SUBTOPOLOGY_2, new Subtopology()
+                .setSubtopologyId(SUBTOPOLOGY_2)
+                .setSourceTopics(List.of("input-1", "explicit"))));
+
+        ConfiguredTopology configuredTopology = InternalTopicManager.configureTopics(
+            LOG, "test-group", "test-member", 0, topology, new KRaftCoordinatorMetadataImage(metadataImage), TIME,
+            Map.of("input-.*", resolved("input-1")));
+
+        assertEquals(Optional.empty(), configuredTopology.subtopologies());
+        assertEquals(Status.AMBIGUOUS_SOURCE_TOPICS, configuredTopology.topicConfigurationException().get().status());
+        assertTrue(configuredTopology.topicConfigurationException().get().getMessage().contains("input-1"));
+    }
+
+    private static ConfiguredTopology configureRegexTopology(MetadataImage metadataImage, Map<String, ResolvedRegularExpression> resolved) {
+        StreamsTopology topology = new StreamsTopology(1, Map.of(
+            SUBTOPOLOGY_1, new Subtopology()
+                .setSubtopologyId(SUBTOPOLOGY_1)
+                .setSourceTopics(List.of("explicit"))
+                .setSourceTopicRegex(List.of("input-.*"))));
+        MetadataImage withExplicit = new MetadataImageBuilder(metadataImage)
+            .addTopic(Uuid.randomUuid(), "explicit", 2)
+            .build();
+        return InternalTopicManager.configureTopics(
+            LOG, "test-group", "test-member", 0, topology, new KRaftCoordinatorMetadataImage(withExplicit), TIME, resolved);
+    }
+
+    private static ResolvedRegularExpression resolved(String... topics) {
+        return new ResolvedRegularExpression(Set.of(topics), 1L, 1L);
     }
 
     @Test

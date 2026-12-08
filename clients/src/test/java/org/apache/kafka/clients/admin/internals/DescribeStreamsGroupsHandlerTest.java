@@ -17,6 +17,7 @@
 package org.apache.kafka.clients.admin.internals;
 
 import org.apache.kafka.clients.admin.StreamsGroupDescription;
+import org.apache.kafka.clients.admin.StreamsGroupSubtopologyDescription;
 import org.apache.kafka.clients.admin.StreamsGroupTopologyDescription;
 import org.apache.kafka.clients.admin.StreamsGroupTopologyDescriptionStatus;
 import org.apache.kafka.common.Node;
@@ -32,11 +33,13 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class DescribeStreamsGroupsHandlerTest {
@@ -286,6 +289,36 @@ public class DescribeStreamsGroupsHandlerTest {
         assertTrue(result.completedKeys.isEmpty());
         assertEquals(Set.of(key), result.failedKeys.keySet());
         assertInstanceOf(IllegalStateException.class, result.failedKeys.get(key));
+    }
+
+    @Test
+    public void testSourceTopicRegexesAreReportedPerSubtopology() {
+        StreamsGroupDescribeResponseData.DescribedGroup describedGroup = newDescribedGroup();
+        describedGroup.topology().setSubtopologies(List.of(
+            new StreamsGroupDescribeResponseData.Subtopology()
+                .setSubtopologyId("0")
+                .setSourceTopics(List.of("input-1", "input-2"))
+                .setSourceTopicRegex(List.of("input-.*")),
+            new StreamsGroupDescribeResponseData.Subtopology()
+                .setSubtopologyId("1")
+                .setSourceTopics(List.of("other"))));
+
+        List<StreamsGroupSubtopologyDescription> subtopologies = List.copyOf(describe(describedGroup).subtopologies());
+
+        assertEquals(List.of("input-1", "input-2"), subtopologies.get(0).sourceTopics());
+        assertEquals(List.of("input-.*"), subtopologies.get(0).sourceTopicRegexes());
+        assertEquals(List.of(), subtopologies.get(1).sourceTopicRegexes());
+    }
+
+    @Test
+    public void testSubtopologyDescriptionsWithDifferentRegexesAreNotEqual() {
+        StreamsGroupSubtopologyDescription withRegex = new StreamsGroupSubtopologyDescription(
+            "0", List.of("a"), List.of("a.*"), List.of(), Map.of(), Map.of());
+        StreamsGroupSubtopologyDescription withoutRegex = new StreamsGroupSubtopologyDescription(
+            "0", List.of("a"), List.of(), Map.of(), Map.of());
+
+        assertNotEquals(withRegex, withoutRegex);
+        assertEquals(List.of(), withoutRegex.sourceTopicRegexes());
     }
 
     private StreamsGroupDescribeResponseData.DescribedGroup newDescribedGroup() {

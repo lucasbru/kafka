@@ -19,7 +19,8 @@
   "name": "StreamsGroupDescribeResponse",
   // Version 1 adds TopologyDescription and TopologyDescriptionStatus (KIP-1331),
   // and AssignorName (KIP-1357).
-  "validVersions": "0-1",
+  // Version 2 adds Subtopology.SourceTopicRegex.
+  "validVersions": "0-2",
   "flexibleVersions": "0+",
   "headerVersions": {
     "0+": "1"
@@ -63,7 +64,9 @@
                 { "name": "SubtopologyId", "type": "string", "versions": "0+",
                   "about": "String to uniquely identify the subtopology." },
                 { "name": "SourceTopics", "type": "[]string", "versions": "0+", "entityType": "topicName",
-                  "about": "The topics the subtopology reads from." },
+                  "about": "The topics the subtopology reads from, including the topics that the regular expressions in SourceTopicRegex currently resolve to." },
+                { "name": "SourceTopicRegex", "type": "[]string", "versions": "2+", "ignorable": true,
+                  "about": "The regular expressions that the subtopology reads from. The topics that they resolve to are part of SourceTopics." },
                 { "name": "RepartitionSinkTopics", "type": "[]string", "versions": "0+", "entityType": "topicName",
                   "about": "The repartition topics the subtopology writes to." },
                 { "name": "StateChangelogTopics", "type": "[]TopicInfo", "versions": "0+",
