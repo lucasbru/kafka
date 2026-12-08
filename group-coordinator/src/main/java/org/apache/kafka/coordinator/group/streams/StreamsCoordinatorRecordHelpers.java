@@ -29,12 +29,16 @@ import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignment
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMemberValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataValue;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexKey;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue;
+import org.apache.kafka.coordinator.group.modern.consumer.ResolvedRegularExpression;
 import org.apache.kafka.coordinator.group.streams.assignor.AssignmentConfigsImpl;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -457,6 +461,60 @@ public class StreamsCoordinatorRecordHelpers {
         return CoordinatorRecord.tombstone(
             new StreamsGroupTopologyKey()
                 .setGroupId(groupId)
+        );
+    }
+
+    /**
+     * Creates a StreamsGroupResolvedRegex record.
+     *
+     * @param groupId  The streams group id.
+     * @param regex    The regular expression.
+     * @param resolved The topics that the regular expression resolved to.
+     * @return The record.
+     */
+    public static CoordinatorRecord newStreamsGroupResolvedRegexRecord(
+        String groupId,
+        String regex,
+        ResolvedRegularExpression resolved
+    ) {
+        Objects.requireNonNull(groupId, "groupId should not be null here");
+        Objects.requireNonNull(regex, "regex should not be null here");
+
+        List<String> topics = new ArrayList<>(resolved.topics());
+        Collections.sort(topics);
+
+        return CoordinatorRecord.record(
+            new StreamsGroupResolvedRegexKey()
+                .setGroupId(groupId)
+                .setRegularExpression(regex),
+            new ApiMessageAndVersion(
+                new StreamsGroupResolvedRegexValue()
+                    .setTopics(topics)
+                    .setVersion(resolved.version())
+                    .setTimestamp(resolved.timestamp()),
+                (short) 0
+            )
+        );
+    }
+
+    /**
+     * Creates a StreamsGroupResolvedRegex tombstone.
+     *
+     * @param groupId The streams group id.
+     * @param regex   The regular expression.
+     * @return The record.
+     */
+    public static CoordinatorRecord newStreamsGroupResolvedRegexTombstoneRecord(
+        String groupId,
+        String regex
+    ) {
+        Objects.requireNonNull(groupId, "groupId should not be null here");
+        Objects.requireNonNull(regex, "regex should not be null here");
+
+        return CoordinatorRecord.tombstone(
+            new StreamsGroupResolvedRegexKey()
+                .setGroupId(groupId)
+                .setRegularExpression(regex)
         );
     }
 }

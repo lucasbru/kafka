@@ -2068,20 +2068,17 @@ public class KafkaStreamsTest {
     }
 
     @Test
-    public void shouldThrowIfPatternSubscriptionUsedWithStreamsProtocol() {
+    public void shouldAllowPatternSubscriptionWithStreamsProtocol() {
         final Properties props = new Properties();
         props.put(StreamsConfig.APPLICATION_ID_CONFIG, "test-app");
         props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:2018");
         props.put(StreamsConfig.GROUP_PROTOCOL_CONFIG, "streams");
-        // Simulate pattern subscription
         final Topology topology = new Topology();
         topology.addSource("source", java.util.regex.Pattern.compile("topic-.*"));
 
-        final UnsupportedOperationException ex = assertThrows(
-            UnsupportedOperationException.class,
-            () -> new KafkaStreams(topology, props)
-        );
-        assert ex.getMessage().contains("Pattern subscriptions are not supported with the STREAMS protocol");
+        try (@SuppressWarnings("unused") final KafkaStreams ignored = new KafkaStreams(topology, new StreamsConfig(props), new MockClientSupplier())) {
+            // constructing the client must not throw
+        }
     }
 
     @Test

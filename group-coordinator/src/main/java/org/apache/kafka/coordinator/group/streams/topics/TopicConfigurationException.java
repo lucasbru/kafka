@@ -40,6 +40,10 @@ public class TopicConfigurationException extends RuntimeException {
         return new TopicConfigurationException(Status.MISSING_SOURCE_TOPICS, message);
     }
 
+    public static TopicConfigurationException ambiguousSourceTopics(String message) {
+        return new TopicConfigurationException(Status.AMBIGUOUS_SOURCE_TOPICS, message);
+    }
+
     public static TopicConfigurationException missingInternalTopics(String message) {
         return new TopicConfigurationException(Status.MISSING_INTERNAL_TOPICS, message);
     }

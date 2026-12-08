@@ -51,6 +51,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *       {@code topologies} runs the default topology only, {@code topics} turns off the topic faults,
  *       {@code version0} lets every member use heartbeat version 1, and {@code racks} turns off rack ids and client
  *       tags.</li>
+ *   <li>{@code streams.sim.shapes}: the topology shapes to draw from, separated by commas, e.g. {@code regex,regexjoin}.
+ *       All shapes by default.</li>
  *   <li>{@code streams.sim.verbose}: prints the trace of every run with a violation.</li>
  *   <li>{@code streams.sim.logLevel}: the level of the coordinator loggers, off by default.</li>
  * </ul>

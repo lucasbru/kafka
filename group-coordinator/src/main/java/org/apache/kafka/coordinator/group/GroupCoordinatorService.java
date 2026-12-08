@@ -157,6 +157,7 @@ import static org.apache.kafka.common.requests.ConsumerGroupHeartbeatRequest.LEA
 import static org.apache.kafka.coordinator.common.runtime.CoordinatorOperationExceptionHelper.handleOperationException;
 import static org.apache.kafka.coordinator.group.Utils.throwIfEmptyString;
 import static org.apache.kafka.coordinator.group.Utils.throwIfNotEmptyCollection;
+import static org.apache.kafka.coordinator.group.Utils.throwIfRegularExpressionIsInvalid;
 import static org.apache.kafka.coordinator.group.Utils.throwIfNotNull;
 import static org.apache.kafka.coordinator.group.Utils.throwIfNull;
 
@@ -557,6 +558,22 @@ public class GroupCoordinatorService implements GroupCoordinator {
         StreamsGroupHeartbeatRequestData.Topology topology
     ) throws StreamsInvalidTopologyException {
         for (StreamsGroupHeartbeatRequestData.Subtopology subtopology: topology.subtopologies()) {
+            for (String regex : subtopology.sourceTopicRegex()) {
+                throwIfRegularExpressionIsInvalid(regex, "SourceTopicRegex");
+            }
+            if (new HashSet<>(subtopology.sourceTopicRegex()).size() != subtopology.sourceTopicRegex().size()) {
+                throw new StreamsInvalidTopologyException(String.format(
+                    "Subtopology %s contains the same regular expression more than once.", subtopology.subtopologyId()));
+            }
+            for (StreamsGroupHeartbeatRequestData.CopartitionGroup copartitionGroup : subtopology.copartitionGroups()) {
+                for (short index : copartitionGroup.sourceTopicRegex()) {
+                    if (index < 0 || index >= subtopology.sourceTopicRegex().size()) {
+                        throw new StreamsInvalidTopologyException(String.format(
+                            "Copartition group of subtopology %s refers to the regular expression %d, which does not exist.",
+                            subtopology.subtopologyId(), index));
+                    }
+                }
+            }
             for (StreamsGroupHeartbeatRequestData.TopicInfo topicInfo: subtopology.stateChangelogTopics()) {
                 if (topicInfo.partitions() != 0) {
                     throw new StreamsInvalidTopologyException(String.format(
@@ -564,6 +581,26 @@ public class GroupCoordinatorService implements GroupCoordinator {
                         topicInfo.name(), topicInfo.partitions()
                     ));
                 }
+            }
+        }
+    }
+
+    /**
+     * A member that sends a topology with regular expressions must understand the response field that tells it which
+     * topics the regular expressions resolved to, which only exists since version 2.
+     */
+    private static void throwIfRegularExpressionsAreNotSupported(
+        StreamsGroupHeartbeatRequestData request,
+        int requestVersion
+    ) throws StreamsInvalidTopologyException {
+        if (requestVersion >= 2 || request.topology() == null) {
+            return;
+        }
+        for (StreamsGroupHeartbeatRequestData.Subtopology subtopology : request.topology().subtopologies()) {
+            if (!subtopology.sourceTopicRegex().isEmpty()) {
+                throw new StreamsInvalidTopologyException(String.format(
+                    "Subtopology %s uses regular expressions, which require StreamsGroupHeartbeat version 2 or later.",
+                    subtopology.subtopologyId()));
             }
         }
     }
@@ -610,22 +647,6 @@ public class GroupCoordinatorService implements GroupCoordinator {
     }
 
     /**
-     * Validates the request. Specifically, throws if any not-yet-supported features are used.
-     *
-     * @param request The request to validate.
-     * @throws InvalidRequestException if the request is not valid.
-     */
-    private static void throwIfStreamsGroupHeartbeatRequestIsUsingUnsupportedFeatures(
-        StreamsGroupHeartbeatRequestData request
-    ) throws InvalidRequestException {
-        if (request.topology() != null) {
-            for (StreamsGroupHeartbeatRequestData.Subtopology subtopology : request.topology().subtopologies()) {
-                throwIfNotEmptyCollection(subtopology.sourceTopicRegex(), "Regular expressions for source topics are not supported yet.");
-            }
-        }
-    }
-
-    /**
      * See
      * {@link GroupCoordinator#streamsGroupHeartbeat(AuthorizableRequestContext, StreamsGroupHeartbeatRequestData)}.
      */
@@ -643,8 +664,8 @@ public class GroupCoordinatorService implements GroupCoordinator {
         }
 
         try {
-            throwIfStreamsGroupHeartbeatRequestIsUsingUnsupportedFeatures(request);
             throwIfStreamsGroupHeartbeatRequestIsInvalid(request);
+            throwIfRegularExpressionsAreNotSupported(request, context.requestVersion());
         } catch (Throwable ex) {
             ApiError apiError = ApiError.fromThrowable(ex);
             return CompletableFuture.completedFuture(

@@ -105,7 +105,8 @@ public class EndpointToPartitionsManager {
         for (String topic : topicNames) {
             Optional<CoordinatorMetadataImage.TopicMetadata> topicMetadata = metadataImage.topicMetadata(topic);
             if (topicMetadata.isEmpty()) {
-                throw new IllegalStateException("Topic " + topic + " not found in metadata image");
+                // A source topic that a regular expression resolved to can be deleted before the topology is configured again.
+                continue;
             }
             int numPartitionsForTopic = topicMetadata.get().partitionCount();
             // A subtopology has as many tasks as its source topic with the most partitions. A source topic with

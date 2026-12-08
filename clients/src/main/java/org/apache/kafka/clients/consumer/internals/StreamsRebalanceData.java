@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -252,6 +253,7 @@ public class StreamsRebalanceData {
     public static class Subtopology {
 
         private final Set<String> sourceTopics;
+        private final Set<String> sourceTopicRegexes;
         private final Set<String> repartitionSinkTopics;
         private final Map<String, TopicInfo> stateChangelogTopics;
         private final Map<String, TopicInfo> repartitionSourceTopics;
@@ -263,7 +265,23 @@ public class StreamsRebalanceData {
                            final Map<String, TopicInfo> stateChangelogTopics,
                            final Collection<Set<String>> copartitionGroups
         ) {
+            this(sourceTopics, Set.of(), repartitionSinkTopics, repartitionSourceTopics, stateChangelogTopics, copartitionGroups);
+        }
+
+        /**
+         * @param sourceTopics       the source topics named explicitly in the topology
+         * @param sourceTopicRegexes the regular expressions of the topology's pattern subscriptions; the topics they
+         *                           match are resolved by the group coordinator
+         */
+        public Subtopology(final Set<String> sourceTopics,
+                           final Set<String> sourceTopicRegexes,
+                           final Set<String> repartitionSinkTopics,
+                           final Map<String, TopicInfo> repartitionSourceTopics,
+                           final Map<String, TopicInfo> stateChangelogTopics,
+                           final Collection<Set<String>> copartitionGroups
+        ) {
             this.sourceTopics = Set.copyOf(Objects.requireNonNull(sourceTopics, "Subtopology ID cannot be null"));
+            this.sourceTopicRegexes = Set.copyOf(Objects.requireNonNull(sourceTopicRegexes, "Source topic regexes cannot be null"));
             this.repartitionSinkTopics =
                 Set.copyOf(Objects.requireNonNull(repartitionSinkTopics, "Repartition sink topics cannot be null"));
             this.repartitionSourceTopics =
@@ -278,8 +296,13 @@ public class StreamsRebalanceData {
                 );
         }
 
+        /** The source topics named explicitly in the topology, not including the topics matched by the regular expressions. */
         public Set<String> sourceTopics() {
             return sourceTopics;
+        }
+
+        public Set<String> sourceTopicRegexes() {
+            return sourceTopicRegexes;
         }
 
         public Set<String> repartitionSinkTopics() {
@@ -302,6 +325,7 @@ public class StreamsRebalanceData {
         public String toString() {
             return "Subtopology{" +
                 "sourceTopics=" + sourceTopics +
+                ", sourceTopicRegexes=" + sourceTopicRegexes +
                 ", repartitionSinkTopics=" + repartitionSinkTopics +
                 ", stateChangelogTopics=" + stateChangelogTopics +
                 ", repartitionSourceTopics=" + repartitionSourceTopics +
@@ -365,6 +389,8 @@ public class StreamsRebalanceData {
 
     private final AtomicReference<Map<HostInfo, EndpointPartitions>> partitionsByHost = new AtomicReference<>(Collections.emptyMap());
 
+    private final AtomicReference<ResolvedSourceTopics> resolvedSourceTopics = new AtomicReference<>(ResolvedSourceTopics.NONE);
+
     private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
 
     private final AtomicReference<List<StreamsGroupHeartbeatResponseData.Status>> statuses = new AtomicReference<>(List.of());
@@ -425,6 +451,85 @@ public class StreamsRebalanceData {
 
     public int topologyEpoch() {
         return 0;
+    }
+
+    /**
+     * The source topics of every subtopology as resolved by the group coordinator, together with the hash that the
+     * coordinator assigned to this resolution. Empty if no subtopology uses regular expressions or if the coordinator
+     * has not sent a resolution yet.
+     */
+    public ResolvedSourceTopics resolvedSourceTopics() {
+        return resolvedSourceTopics.get();
+    }
+
+    public void setResolvedSourceTopics(final ResolvedSourceTopics resolved) {
+        resolvedSourceTopics.set(Objects.requireNonNull(resolved));
+    }
+
+    /** True if at least one subtopology subscribes to topics by regular expression. */
+    public boolean hasSourceTopicRegexes() {
+        return subtopologies.values().stream().anyMatch(s -> !s.sourceTopicRegexes().isEmpty());
+    }
+
+    public static class ResolvedSourceTopics {
+
+        public static final ResolvedSourceTopics NONE = new ResolvedSourceTopics(0, Map.of());
+
+        private final long hash;
+        private final Map<String, Map<String, Integer>> topicsBySubtopology;
+
+        public ResolvedSourceTopics(final long hash, final Map<String, Map<String, Integer>> topicsBySubtopology) {
+            this.hash = hash;
+            final Map<String, Map<String, Integer>> copy = new TreeMap<>();
+            topicsBySubtopology.forEach((id, topics) -> copy.put(id, Collections.unmodifiableMap(new TreeMap<>(topics))));
+            this.topicsBySubtopology = Collections.unmodifiableMap(copy);
+        }
+
+        public long hash() {
+            return hash;
+        }
+
+        /**
+         * The source topics of a subtopology with their partition counts. For a subtopology that uses regular
+         * expressions this is the resolution received from the group coordinator, which covers both the topics
+         * named in the topology and the topics matched by the regular expressions. For any other subtopology it is the
+         * topics named in the topology, and the partition counts are unknown ({@code -1}).
+         */
+        public Map<String, Integer> sourceTopics(final String subtopologyId, final Subtopology subtopology) {
+            if (subtopology.sourceTopicRegexes().isEmpty()) {
+                final Map<String, Integer> topics = new TreeMap<>();
+                subtopology.sourceTopics().forEach(t -> topics.put(t, -1));
+                return topics;
+            }
+            return topicsBySubtopology.getOrDefault(subtopologyId, Map.of());
+        }
+
+        /** Subtopology ID to source topic to partition count. */
+        public Map<String, Map<String, Integer>> topicsBySubtopology() {
+            return topicsBySubtopology;
+        }
+
+        @Override
+        public boolean equals(final Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o == null || getClass() != o.getClass()) {
+                return false;
+            }
+            final ResolvedSourceTopics that = (ResolvedSourceTopics) o;
+            return hash == that.hash && topicsBySubtopology.equals(that.topicsBySubtopology);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(hash, topicsBySubtopology);
+        }
+
+        @Override
+        public String toString() {
+            return "ResolvedSourceTopics{hash=" + hash + ", topicsBySubtopology=" + topicsBySubtopology + '}';
+        }
     }
 
     public void setReconciledAssignment(final Assignment assignment) {

@@ -86,7 +86,8 @@ public class StreamsGroupHeartbeatResponse extends AbstractResponse {
         MISSING_INTERNAL_TOPICS((byte) 3, "One or more internal topics are missing."),
         SHUTDOWN_APPLICATION((byte) 4, "A client requested the shutdown of the whole application."),
         ASSIGNMENT_DELAYED((byte) 5, "The assignment was delayed by the coordinator."),
-        MISSING_CLIENT_TAGS((byte) 6, "One or more required client tags for rack-aware standby task assignment are missing.");
+        MISSING_CLIENT_TAGS((byte) 6, "One or more required client tags for rack-aware standby task assignment are missing."),
+        AMBIGUOUS_SOURCE_TOPICS((byte) 7, "One or more topics are source topics of more than one subtopology.");
 
         private static final Map<Byte, Status> CODE_TO_STATUS;
 

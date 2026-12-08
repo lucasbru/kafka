@@ -1085,9 +1085,6 @@ public class KafkaStreams implements AutoCloseable {
             if (topologyMetadata.hasNamedTopologies()) {
                 throw new UnsupportedOperationException("Named topologies are not supported with the STREAMS protocol.");
             }
-            if (topologyMetadata.usesPatternSubscription()) {
-                throw new UnsupportedOperationException("Pattern subscriptions are not supported with the STREAMS protocol.");
-            }
             if (!(clientSupplier instanceof DefaultKafkaClientSupplier)) {
                 log.warn("A non-default kafka client supplier was supplied. Note that supplying a custom main consumer" +
                     " is not supported with the STREAMS protocol.");

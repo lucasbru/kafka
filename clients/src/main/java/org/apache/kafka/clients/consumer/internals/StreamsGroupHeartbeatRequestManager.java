@@ -129,6 +129,7 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
             data.setMemberId(membershipManager.memberId());
             data.setMemberEpoch(membershipManager.memberEpoch());
             data.setEndpointInformationEpoch(endpointInformationEpoch);
+            data.setResolvedSourceTopicsHash(streamsRebalanceData.resolvedSourceTopics().hash());
             membershipManager.groupInstanceId().ifPresent(data::setInstanceId);
 
             boolean joining = membershipManager.state() == MemberState.JOINING;
@@ -309,6 +310,9 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
             ArrayList<String> sortedSourceTopics = new ArrayList<>(subtopology.sourceTopics());
             Collections.sort(sortedSourceTopics);
             subtopologyData.setSourceTopics(sortedSourceTopics);
+            ArrayList<String> sortedSourceTopicRegexes = new ArrayList<>(subtopology.sourceTopicRegexes());
+            Collections.sort(sortedSourceTopicRegexes);
+            subtopologyData.setSourceTopicRegex(sortedSourceTopicRegexes);
             ArrayList<String> sortedSinkTopics = new ArrayList<>(subtopology.repartitionSinkTopics());
             Collections.sort(sortedSinkTopics);
             subtopologyData.setRepartitionSinkTopics(sortedSinkTopics);
@@ -326,6 +330,11 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
                     .boxed()
                     .collect(Collectors.toMap(subtopologyData.sourceTopics()::get, Integer::shortValue));
 
+            final Map<String, Short> sourceTopicRegexesMap =
+                IntStream.range(0, subtopologyData.sourceTopicRegex().size())
+                    .boxed()
+                    .collect(Collectors.toMap(subtopologyData.sourceTopicRegex()::get, Integer::shortValue));
+
             final Map<String, Short> repartitionSourceTopics =
                 IntStream.range(0, subtopologyData.repartitionSourceTopics().size())
                     .boxed()
@@ -334,18 +343,21 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
                             Integer::shortValue));
 
             return copartitionGroups.stream()
-                .map(x -> getCopartitionGroupFromStreams(x, sourceTopicsMap, repartitionSourceTopics))
+                .map(x -> getCopartitionGroupFromStreams(x, sourceTopicsMap, sourceTopicRegexesMap, repartitionSourceTopics))
                 .collect(Collectors.toList());
         }
 
         private static StreamsGroupHeartbeatRequestData.CopartitionGroup getCopartitionGroupFromStreams(final Set<String> topicNames,
                                                                                                         final Map<String, Short> sourceTopicsMap,
+                                                                                                        final Map<String, Short> sourceTopicRegexesMap,
                                                                                                         final Map<String, Short> repartitionSourceTopics) {
             StreamsGroupHeartbeatRequestData.CopartitionGroup copartitionGroup = new StreamsGroupHeartbeatRequestData.CopartitionGroup();
 
             topicNames.forEach(topicName -> {
                 if (sourceTopicsMap.containsKey(topicName)) {
                     copartitionGroup.sourceTopics().add(sourceTopicsMap.get(topicName));
+                } else if (sourceTopicRegexesMap.containsKey(topicName)) {
+                    copartitionGroup.sourceTopicRegex().add(sourceTopicRegexesMap.get(topicName));
                 } else if (repartitionSourceTopics.containsKey(topicName)) {
                     copartitionGroup.repartitionSourceTopics()
                         .add(repartitionSourceTopics.get(topicName));
@@ -778,7 +790,37 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
 
         maybeLogStatuses(data.status());
 
+        if (data.memberEpoch() >= 0) {
+            storeResolvedSourceTopics(data);
+        }
+
         membershipManager.onHeartbeatSuccess(response);
+    }
+
+    /**
+     * Stores the source topics that the coordinator resolved the regular expressions to. This happens before the
+     * membership manager processes the response, so that reconciliation sees the partitions of the matched topics.
+     * The hash is kept even when the topics are unchanged, so that it is echoed in the next request.
+     */
+    private void storeResolvedSourceTopics(final StreamsGroupHeartbeatResponseData data) {
+        final List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolved = data.resolvedSourceTopics();
+        if (resolved == null) {
+            return;
+        }
+        final Map<String, Map<String, Integer>> topicsBySubtopology = new HashMap<>();
+        for (final StreamsGroupHeartbeatResponseData.SubtopologySourceTopics subtopology : resolved) {
+            final Map<String, Integer> topics = new HashMap<>();
+            for (final StreamsGroupHeartbeatResponseData.TopicPartitionCount topic : subtopology.topics()) {
+                topics.put(topic.topic(), topic.numPartitions());
+            }
+            topicsBySubtopology.put(subtopology.subtopologyId(), topics);
+        }
+        final StreamsRebalanceData.ResolvedSourceTopics newResolution =
+            new StreamsRebalanceData.ResolvedSourceTopics(data.resolvedSourceTopicsHash(), topicsBySubtopology);
+        if (!newResolution.equals(streamsRebalanceData.resolvedSourceTopics())) {
+            logger.info("Received resolved source topics from the group coordinator: {}", newResolution);
+            streamsRebalanceData.setResolvedSourceTopics(newResolution);
+        }
     }
 
     private static List<String> unknownStatuses(final List<StreamsGroupHeartbeatResponseData.Status> statuses) {

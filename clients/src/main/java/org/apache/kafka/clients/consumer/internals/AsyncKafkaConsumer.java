@@ -2164,7 +2164,9 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
             .orElseThrow(() -> new IllegalStateException("Consumer was not created to be used with Streams rebalance protocol events"))
             .setRebalanceListener(streamsRebalanceListener);
 
-        subscribeInternal(topics, null);
+        // A topology that only subscribes by regular expression names no topics. Its member must still join the group,
+        // so an empty collection is not treated as an unsubscribe.
+        subscribeInternal(topics, null, true);
     }
 
     @Override
@@ -2301,12 +2303,16 @@ public class AsyncKafkaConsumer<K, V> implements ConsumerDelegate<K, V> {
     }
 
     private void subscribeInternal(Collection<String> topics, RebalanceListener listener) {
+        subscribeInternal(topics, listener, false);
+    }
+
+    private void subscribeInternal(Collection<String> topics, RebalanceListener listener, boolean allowEmptyTopics) {
         acquireAndEnsureOpen();
         try {
             throwIfGroupIdNotDefined();
             if (topics == null)
                 throw new IllegalArgumentException("Topic collection to subscribe to cannot be null");
-            if (topics.isEmpty()) {
+            if (topics.isEmpty() && !allowEmptyTopics) {
                 // treat subscribing to empty topic list as the same as unsubscribing
                 unsubscribe();
             } else {

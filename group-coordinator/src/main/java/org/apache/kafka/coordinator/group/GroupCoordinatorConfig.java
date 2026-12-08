@@ -274,6 +274,11 @@ public class GroupCoordinatorConfig {
         "the topics matching the group subscribed regexes. This is only applicable to consumer groups using the consumer group protocol. ";
     public static final int CONSUMER_GROUP_REGEX_REFRESH_INTERVAL_MS_DEFAULT = 10 * 60 * 1000; // 10 minutes
 
+    public static final String STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_CONFIG = "group.streams.regex.refresh.interval.ms";
+    public static final String STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_DOC = "The interval at which the group coordinator will refresh " +
+        "the topics matching the regular expressions of the topology of a streams group. This is only applicable to streams groups using the streams group protocol.";
+    public static final int STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_DEFAULT = 10 * 60 * 1000; // 10 minutes
+
     ///
     /// Share group configs
     ///
@@ -507,6 +512,7 @@ public class GroupCoordinatorConfig {
         .define(CONSUMER_GROUP_ASSIGNOR_OFFLOAD_ENABLE_CONFIG, BOOLEAN, CONSUMER_GROUP_ASSIGNOR_OFFLOAD_ENABLE_DEFAULT, MEDIUM, CONSUMER_GROUP_ASSIGNOR_OFFLOAD_ENABLE_DOC)
         // Interval config used for testing purposes.
         .defineInternal(CONSUMER_GROUP_REGEX_REFRESH_INTERVAL_MS_CONFIG, INT, CONSUMER_GROUP_REGEX_REFRESH_INTERVAL_MS_DEFAULT, atLeast(10 * 1000), MEDIUM, CONSUMER_GROUP_REGEX_REFRESH_INTERVAL_MS_DOC)
+        .defineInternal(STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_CONFIG, INT, STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_DEFAULT, atLeast(10 * 1000), MEDIUM, STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_DOC)
 
         // Share group configs
         .define(SHARE_GROUP_SESSION_TIMEOUT_MS_CONFIG, INT, SHARE_GROUP_SESSION_TIMEOUT_MS_DEFAULT, atLeast(1), MEDIUM, SHARE_GROUP_SESSION_TIMEOUT_MS_DOC)
@@ -586,6 +592,7 @@ public class GroupCoordinatorConfig {
     private final int consumerGroupMinAssignmentIntervalMs;
     private final int consumerGroupMaxAssignmentIntervalMs;
     private final int consumerGroupRegexRefreshIntervalMs;
+    private final int streamsGroupRegexRefreshIntervalMs;
     // Share group configurations
     private final int shareGroupMaxSize;
     private final int shareGroupSessionTimeoutMs;
@@ -655,6 +662,7 @@ public class GroupCoordinatorConfig {
         this.consumerGroupMinAssignmentIntervalMs = config.getInt(GroupCoordinatorConfig.CONSUMER_GROUP_MIN_ASSIGNMENT_INTERVAL_MS_CONFIG);
         this.consumerGroupMaxAssignmentIntervalMs = config.getInt(GroupCoordinatorConfig.CONSUMER_GROUP_MAX_ASSIGNMENT_INTERVAL_MS_CONFIG);
         this.consumerGroupRegexRefreshIntervalMs = config.getInt(GroupCoordinatorConfig.CONSUMER_GROUP_REGEX_REFRESH_INTERVAL_MS_CONFIG);
+        this.streamsGroupRegexRefreshIntervalMs = config.getInt(GroupCoordinatorConfig.STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_CONFIG);
         // Share group configurations
         this.shareGroupSessionTimeoutMs = config.getInt(GroupCoordinatorConfig.SHARE_GROUP_SESSION_TIMEOUT_MS_CONFIG);
         this.shareGroupMinSessionTimeoutMs = config.getInt(GroupCoordinatorConfig.SHARE_GROUP_MIN_SESSION_TIMEOUT_MS_CONFIG);
@@ -1300,6 +1308,13 @@ public class GroupCoordinatorConfig {
      */
     public int consumerGroupRegexRefreshIntervalMs() {
         return consumerGroupRegexRefreshIntervalMs;
+    }
+
+    /**
+     * The streams group regex refresh interval in milliseconds.
+     */
+    public int streamsGroupRegexRefreshIntervalMs() {
+        return streamsGroupRegexRefreshIntervalMs;
     }
 
     /**

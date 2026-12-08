@@ -31,6 +31,7 @@ import org.apache.kafka.image.MetadataProvenance;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 
@@ -38,7 +39,7 @@ import java.util.function.Consumer;
  * The topics of the cluster in the {@link StreamsGroupSimulation}, as a KRaft metadata image that each change replaces
  * with a new version.
  */
-final class SimMetadata {
+final class SimMetadata implements SimTopology.Topics {
 
     record Topic(Uuid id, int partitions) { }
 
@@ -49,9 +50,15 @@ final class SimMetadata {
     private MetadataImage image = MetadataImage.EMPTY;
     private long version;
 
-    OptionalInt partitions(String topic) {
+    @Override
+    public OptionalInt partitions(String topic) {
         Topic t = topics.get(topic);
         return t == null ? OptionalInt.empty() : OptionalInt.of(t.partitions());
+    }
+
+    @Override
+    public Set<String> names() {
+        return Set.copyOf(topics.keySet());
     }
 
     boolean exists(String topic) {

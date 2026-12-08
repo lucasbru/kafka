@@ -139,6 +139,7 @@ import org.apache.kafka.coordinator.group.generated.ShareGroupTargetAssignmentMe
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMemberMetadataValue.Endpoint;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMetadataKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMetadataValue;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMemberKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue;
@@ -28500,6 +28501,132 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
+    public void testStreamsGroupResolvesSourceTopicRegexOnJoin() {
+        String groupId = "fooup";
+        String memberId = Uuid.randomUuid().toString();
+        String subtopology1 = "subtopology1";
+        Uuid foo1Id = Uuid.randomUuid();
+        Uuid foo2Id = Uuid.randomUuid();
+        Topology topology = new Topology().setSubtopologies(List.of(
+            new Subtopology().setSubtopologyId(subtopology1).setSourceTopicRegex(List.of("foo.*"))
+        ));
+
+        MockTaskAssignor assignor = new MockTaskAssignor("sticky");
+        GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
+            .withStreamsGroupTaskAssignors(List.of(assignor))
+            .withMetadataImage(new MetadataImageBuilder()
+                .addTopic(foo1Id, "foo1", 2)
+                .addTopic(foo2Id, "foo2", 2)
+                .addTopic(Uuid.randomUuid(), "bar", 2)
+                .buildCoordinatorMetadataImage())
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, 0)
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNMENT_INTERVAL_MS_CONFIG, 0)
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNOR_OFFLOAD_ENABLE_CONFIG, false)
+            .build();
+
+        context.time.sleep(GroupMetadataManager.REGEX_BATCH_REFRESH_MIN_INTERVAL_MS + 1);
+
+        // The regular expression is not resolved yet, so the topology cannot be ready and the member gets no tasks.
+        CoordinatorResult<StreamsGroupHeartbeatResult, CoordinatorRecord> result = context.streamsGroupHeartbeat(
+            new StreamsGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(0)
+                .setRebalanceTimeoutMs(1500)
+                .setTopology(topology)
+                .setActiveTasks(List.of())
+                .setStandbyTasks(List.of())
+                .setWarmupTasks(List.of()));
+        assertNull(result.response().data().resolvedSourceTopics());
+        StreamsGroup group = context.groupMetadataManager.streamsGroup(groupId);
+        assertTrue(group.resolvedRegularExpressions().isEmpty());
+
+        // The resolution is scheduled and persisted when it completes.
+        assertTrue(context.executor.isScheduled(GroupMetadataManager.streamsRegexRefreshKey(groupId)));
+        int epochBefore = group.groupEpoch();
+        MockCoordinatorExecutor.ExecutorResult<CoordinatorRecord> executorResult =
+            context.processTask(GroupMetadataManager.streamsRegexRefreshKey(groupId));
+        assertNotNull(executorResult);
+
+        assertEquals(Set.of("foo1", "foo2"), group.resolvedRegularExpressions().get("foo.*").topics());
+        assertEquals(epochBefore + 1, group.groupEpoch());
+        assertTrue(group.configuredTopology().orElseThrow().isReady());
+        assertEquals(
+            Set.of("foo1", "foo2"),
+            group.configuredTopology().orElseThrow().subtopologies().orElseThrow().get(subtopology1).sourceTopics());
+        assertTrue(executorResult.result().records().stream()
+            .anyMatch(r -> r.key() instanceof StreamsGroupResolvedRegexKey));
+        // Topics created later that match are picked up by the next resolution, but not within the minimal refresh interval.
+        assertFalse(context.executor.isScheduled(GroupMetadataManager.streamsRegexRefreshKey(groupId)));
+    }
+
+    @Test
+    public void testStreamsGroupResolvedSourceTopicsAreReportedUntilMemberEchoesHash() {
+        String groupId = "fooup";
+        String memberId = Uuid.randomUuid().toString();
+        String subtopology1 = "subtopology1";
+        Topology topology = new Topology().setSubtopologies(List.of(
+            new Subtopology().setSubtopologyId(subtopology1).setSourceTopicRegex(List.of("foo.*"))
+        ));
+
+        MockTaskAssignor assignor = new MockTaskAssignor("sticky");
+        GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
+            .withStreamsGroupTaskAssignors(List.of(assignor))
+            .withMetadataImage(new MetadataImageBuilder()
+                .addTopic(Uuid.randomUuid(), "foo1", 2)
+                .addTopic(Uuid.randomUuid(), "foo2", 3)
+                .buildCoordinatorMetadataImage())
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, 0)
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNMENT_INTERVAL_MS_CONFIG, 0)
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNOR_OFFLOAD_ENABLE_CONFIG, false)
+            .build();
+        context.time.sleep(GroupMetadataManager.REGEX_BATCH_REFRESH_MIN_INTERVAL_MS + 1);
+
+        CoordinatorResult<StreamsGroupHeartbeatResult, CoordinatorRecord> result = context.streamsGroupHeartbeat(
+            new StreamsGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(0)
+                .setRebalanceTimeoutMs(1500)
+                .setTopology(topology)
+                .setActiveTasks(List.of())
+                .setStandbyTasks(List.of())
+                .setWarmupTasks(List.of()));
+        context.processTask(GroupMetadataManager.streamsRegexRefreshKey(groupId));
+
+        assignor.prepareGroupAssignment(
+            Map.of(memberId, TaskAssignmentTestUtil.mkTasksTuple(TaskRole.ACTIVE, TaskAssignmentTestUtil.mkTasks(subtopology1, 0, 1, 2))));
+
+        // The member does not know the resolution yet, so it is sent the resolved topics.
+        result = context.streamsGroupHeartbeat(
+            new StreamsGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(result.response().data().memberEpoch())
+                .setResolvedSourceTopicsHash(0L));
+        StreamsGroupHeartbeatResponseData data = result.response().data();
+        assertNotNull(data.resolvedSourceTopics());
+        assertEquals(1, data.resolvedSourceTopics().size());
+        assertEquals(subtopology1, data.resolvedSourceTopics().get(0).subtopologyId());
+        assertEquals(
+            Map.of("foo1", 2, "foo2", 3),
+            data.resolvedSourceTopics().get(0).topics().stream().collect(
+                Collectors.toMap(StreamsGroupHeartbeatResponseData.TopicPartitionCount::topic, StreamsGroupHeartbeatResponseData.TopicPartitionCount::numPartitions))
+        );
+
+        // Once the member echoes the hash, the topics are not sent again.
+        long hash = data.resolvedSourceTopicsHash();
+        result = context.streamsGroupHeartbeat(
+            new StreamsGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(data.memberEpoch())
+                .setResolvedSourceTopicsHash(hash));
+        assertNull(result.response().data().resolvedSourceTopics());
+        assertEquals(hash, result.response().data().resolvedSourceTopicsHash());
+    }
+
+    @Test
     public void testStreamsGroupEndpointInformationIncludesNewMember() {
         String groupId = "fooup";
         String memberId1 = Uuid.randomUuid().toString();
@@ -30074,6 +30201,11 @@ public class GroupMetadataManagerTest {
                             .setSubtopologies(List.of(new StreamsGroupTopologyValue.Subtopology()
                                 .setSubtopologyId("subtopology")
                                 .setSourceTopics(List.of(topicName))))
+                    ),
+                    StreamsCoordinatorRecordHelpers.newStreamsGroupResolvedRegexRecord(
+                        groupId,
+                        "topic.*",
+                        new ResolvedRegularExpression(Set.of(topicName), 1L, 0L)
                     )
                 );
             }

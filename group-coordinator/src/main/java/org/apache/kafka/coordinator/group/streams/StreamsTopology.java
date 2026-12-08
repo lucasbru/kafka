@@ -32,6 +32,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -104,6 +106,92 @@ public record StreamsTopology(int topologyEpoch,
                     x.stateChangelogTopics().stream().map(TopicInfo::name)
                 )
             ).collect(Collectors.toSet());
+    }
+
+    /**
+     * @return The regular expressions of all subtopologies.
+     */
+    public Set<String> sourceTopicRegexes() {
+        return subtopologies.values().stream()
+            .flatMap(x -> x.sourceTopicRegex().stream())
+            .collect(Collectors.toSet());
+    }
+
+    /**
+     * @return Whether any subtopology reads from topics that are identified by a regular expression.
+     */
+    public boolean hasSourceTopicRegexes() {
+        return subtopologies.values().stream().anyMatch(x -> !x.sourceTopicRegex().isEmpty());
+    }
+
+    /**
+     * Returns the topics that are required by the topology, including the topics that its regular expressions resolved to.
+     *
+     * @param resolvedTopics The topics that each regular expression resolves to. Regular expressions that are not in the map are treated as
+     *                       matching no topic.
+     * @return set of topics required by the topology
+     */
+    public Set<String> requiredTopics(Function<String, Set<String>> resolvedTopics) {
+        Set<String> result = new HashSet<>(requiredTopics());
+        sourceTopicRegexes().forEach(regex -> result.addAll(resolvedTopics.apply(regex)));
+        return result;
+    }
+
+    /**
+     * Returns a copy of this topology in which the regular expressions of every subtopology are replaced by the topics that they resolve
+     * to: the topics are appended to the source topics of the subtopology, and the regular expressions of copartition groups become
+     * the source topic indexes of the topics that they resolve to. The regular expressions themselves are kept in the subtopology.
+     * <p>
+     * Topics that the topology creates itself (repartition and changelog topics) are never source topics through a regular expression,
+     * so they are ignored. Topics that a subtopology names explicitly are not added a second time.
+     *
+     * @param resolvedTopics The topics that each regular expression resolves to. Regular expressions that are not in the map are treated as
+     *                       matching no topic.
+     * @return The topology with resolved regular expressions.
+     */
+    public StreamsTopology withResolvedSourceTopics(Function<String, Set<String>> resolvedTopics) {
+        if (!hasSourceTopicRegexes()) {
+            return this;
+        }
+        Set<String> internalTopics = new HashSet<>();
+        subtopologies.values().forEach(x -> {
+            x.repartitionSourceTopics().forEach(topic -> internalTopics.add(topic.name()));
+            x.stateChangelogTopics().forEach(topic -> internalTopics.add(topic.name()));
+        });
+
+        Map<String, Subtopology> result = new HashMap<>();
+        for (Subtopology subtopology : subtopologies.values()) {
+            Subtopology resolved = subtopology.duplicate();
+            if (!subtopology.sourceTopicRegex().isEmpty()) {
+                List<String> sourceTopics = new ArrayList<>(subtopology.sourceTopics());
+                // For each regular expression the indexes of its topics in the extended list of source topics.
+                List<List<Short>> indexesOfRegex = new ArrayList<>();
+                for (String regex : subtopology.sourceTopicRegex()) {
+                    List<Short> indexes = new ArrayList<>();
+                    for (String topic : new TreeSet<>(resolvedTopics.apply(regex))) {
+                        if (internalTopics.contains(topic)) {
+                            continue;
+                        }
+                        int index = sourceTopics.indexOf(topic);
+                        if (index < 0) {
+                            index = sourceTopics.size();
+                            sourceTopics.add(topic);
+                        }
+                        indexes.add((short) index);
+                    }
+                    indexesOfRegex.add(indexes);
+                }
+                resolved.setSourceTopics(sourceTopics);
+                for (CopartitionGroup group : resolved.copartitionGroups()) {
+                    Set<Short> indexes = new TreeSet<>(group.sourceTopics());
+                    group.sourceTopicRegex().forEach(regexIndex -> indexes.addAll(indexesOfRegex.get(regexIndex)));
+                    group.setSourceTopics(new ArrayList<>(indexes));
+                    group.setSourceTopicRegex(new ArrayList<>());
+                }
+            }
+            result.put(resolved.subtopologyId(), resolved);
+        }
+        return new StreamsTopology(topologyEpoch, result);
     }
 
     /**

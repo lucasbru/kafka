@@ -54,6 +54,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -142,6 +143,7 @@ public class StreamsMembershipManagerTest {
             metrics
         );
         membershipManager.registerStateListener(memberStateListener);
+        lenient().when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(StreamsRebalanceData.ResolvedSourceTopics.NONE);
         verifyInStateUnsubscribed(membershipManager);
     }
 
@@ -309,6 +311,99 @@ public class StreamsMembershipManagerTest {
         completeAssignment(onTasksAssignedCallbackExecuted);
         verifyInStateAcknowledgingAfterOnTaskAssignedCallbackExecuted(expectedFullPartitionsToAssign);
         verifyThatNoTasksHaveBeenRevoked();
+    }
+
+    private void setupRegexSubtopology(final StreamsRebalanceData.ResolvedSourceTopics resolved) {
+        lenient().when(streamsRebalanceData.subtopologies()).thenReturn(
+            Map.of(
+                SUBTOPOLOGY_ID_0,
+                new StreamsRebalanceData.Subtopology(
+                    Set.of(TOPIC_0),
+                    Set.of("topic-.*"),
+                    Set.of(),
+                    Map.of(),
+                    Map.of(),
+                    List.of()
+                )
+            )
+        );
+        lenient().when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(resolved);
+    }
+
+    @Test
+    public void testReconcilingRegexSubtopologyUsesResolvedTopicsAndPartitionCounts() {
+        // topic-a only has one partition, so the task for partition 1 does not read from it
+        setupRegexSubtopology(new StreamsRebalanceData.ResolvedSourceTopics(
+            7L, Map.of(SUBTOPOLOGY_ID_0, Map.of(TOPIC_0, 2, "topic-a", 1))));
+        joining();
+
+        reconcile(makeHeartbeatResponseWithActiveTasks(SUBTOPOLOGY_ID_0, List.of(PARTITION_0, PARTITION_1)));
+
+        final Set<TopicPartition> expectedPartitions = Set.of(
+            new TopicPartition(TOPIC_0, PARTITION_0),
+            new TopicPartition(TOPIC_0, PARTITION_1),
+            new TopicPartition("topic-a", PARTITION_0)
+        );
+        final StreamsTasksAssignedEvent event = verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(
+            Set.of(
+                new StreamsRebalanceData.TaskId(SUBTOPOLOGY_ID_0, PARTITION_0),
+                new StreamsRebalanceData.TaskId(SUBTOPOLOGY_ID_0, PARTITION_1)
+            ), Set.of(), Set.of());
+        assertEquals(expectedPartitions, new HashSet<>(event.assignedPartitions()));
+        assertEquals(expectedPartitions, new HashSet<>(event.addedPartitions()));
+        completeAssignment(event);
+        verify(subscriptionState).subscribeToAssignedTopics(event.assignedPartitions());
+    }
+
+    @Test
+    public void testChangedResolutionReconcilesUnchangedTasksWithNewPartitions() {
+        setupRegexSubtopology(new StreamsRebalanceData.ResolvedSourceTopics(
+            7L, Map.of(SUBTOPOLOGY_ID_0, Map.of(TOPIC_0, 1))));
+        final Set<StreamsRebalanceData.TaskId> activeTasks = Set.of(new StreamsRebalanceData.TaskId(SUBTOPOLOGY_ID_0, PARTITION_0));
+        final TopicPartition topic0Partition0 = new TopicPartition(TOPIC_0, PARTITION_0);
+        when(subscriptionState.assignedPartitions())
+            .thenReturn(Set.of())
+            .thenReturn(Set.of(topic0Partition0));
+        joining();
+        reconcile(makeHeartbeatResponseWithActiveTasks(SUBTOPOLOGY_ID_0, List.of(PARTITION_0)));
+        acknowledging(verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(activeTasks, Set.of(), Set.of()));
+
+        // a topic that matches the regular expression is created; the task assignment is the same as before
+        setupRegexSubtopology(new StreamsRebalanceData.ResolvedSourceTopics(
+            8L, Map.of(SUBTOPOLOGY_ID_0, Map.of(TOPIC_0, 1, "topic-a", 1))));
+        reconcile(makeHeartbeatResponseWithoutAssignment());
+
+        final StreamsTasksAssignedEvent event = verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(activeTasks, Set.of(), Set.of());
+        assertEquals(
+            Set.of(topic0Partition0, new TopicPartition("topic-a", PARTITION_0)),
+            new HashSet<>(event.assignedPartitions()));
+        assertEquals(Set.of(new TopicPartition("topic-a", PARTITION_0)), new HashSet<>(event.addedPartitions()));
+    }
+
+    @Test
+    public void testGroupNotReadyWhileSourceTopicsAreAmbiguous() {
+        setupStreamsRebalanceDataWithOneSubtopologyOneSourceTopic(SUBTOPOLOGY_ID_0, TOPIC_0);
+        joining();
+
+        reconcile(makeHeartbeatResponse(
+            List.of(new StreamsGroupHeartbeatResponseData.TaskIds().setSubtopologyId(SUBTOPOLOGY_ID_0).setPartitions(List.of(PARTITION_0))),
+            List.of(),
+            List.of(),
+            MEMBER_EPOCH,
+            List.of(new StreamsGroupHeartbeatResponseData.Status()
+                .setStatusCode(StreamsGroupHeartbeatResponse.Status.AMBIGUOUS_SOURCE_TOPICS.code())
+                .setStatusDetail("topic-a is matched by two subtopologies"))
+        ));
+
+        verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(
+            Set.of(new StreamsRebalanceData.TaskId(SUBTOPOLOGY_ID_0, PARTITION_0)), Set.of(), Set.of(), false);
+    }
+
+    private StreamsGroupHeartbeatResponse makeHeartbeatResponseWithoutAssignment() {
+        return new StreamsGroupHeartbeatResponse(new StreamsGroupHeartbeatResponseData()
+            .setErrorCode(Errors.NONE.code())
+            .setMemberId(membershipManager.memberId())
+            .setMemberEpoch(MEMBER_EPOCH));
     }
 
     @Test

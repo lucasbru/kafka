@@ -1180,6 +1180,16 @@ public class InternalTopologyBuilder {
      * @return groups of topic names
      */
     public synchronized Map<Subtopology, TopicsInfo> subtopologyToTopicsInfo() {
+        return subtopologyToTopicsInfo(false);
+    }
+
+    /**
+     * @param includePatternOnlySubtopologies if true, subtopologies whose only sources are pattern subscriptions are
+     *                                        included even though no topics were matched yet. Pattern subscriptions are
+     *                                        resolved by the group coordinator with the Streams rebalance protocol,
+     *                                        so the topics they match are not known to the builder.
+     */
+    public synchronized Map<Subtopology, TopicsInfo> subtopologyToTopicsInfo(final boolean includePatternOnlySubtopologies) {
         final Map<Subtopology, TopicsInfo> topicGroups = new LinkedHashMap<>();
 
         if (nodeGroups == null) {
@@ -1189,6 +1199,7 @@ public class InternalTopologyBuilder {
         for (final Map.Entry<Integer, Set<String>> entry : nodeGroups.entrySet()) {
             final Set<String> sinkTopics = new HashSet<>();
             final Set<String> sourceTopics = new HashSet<>();
+            final Set<String> sourceTopicRegexes = sourceTopicRegexesOf(entry.getValue());
             final Map<String, InternalTopicConfig> repartitionTopics = new HashMap<>();
             final Map<String, InternalTopicConfig> stateChangelogTopics = new HashMap<>();
             for (final String node : entry.getValue()) {
@@ -1242,16 +1253,30 @@ public class InternalTopologyBuilder {
                     }
                 }
             }
-            if (!sourceTopics.isEmpty()) {
+            if (hasSources(sourceTopics, sourceTopicRegexes, includePatternOnlySubtopologies)) {
                 topicGroups.put(new Subtopology(entry.getKey(), topologyName), new TopicsInfo(
                         Collections.unmodifiableSet(sinkTopics),
                         Collections.unmodifiableSet(sourceTopics),
+                        Collections.unmodifiableSet(sourceTopicRegexes),
                         Collections.unmodifiableMap(repartitionTopics),
                         Collections.unmodifiableMap(stateChangelogTopics)));
             }
         }
 
         return Collections.unmodifiableMap(topicGroups);
+    }
+
+    private Set<String> sourceTopicRegexesOf(final Set<String> nodes) {
+        return nodes.stream()
+            .filter(nodeToSourcePatterns::containsKey)
+            .map(node -> nodeToSourcePatterns.get(node).pattern())
+            .collect(Collectors.toSet());
+    }
+
+    private static boolean hasSources(final Set<String> sourceTopics,
+                                      final Set<String> sourceTopicRegexes,
+                                      final boolean includePatternOnlySubtopologies) {
+        return !sourceTopics.isEmpty() || (includePatternOnlySubtopologies && !sourceTopicRegexes.isEmpty());
     }
 
     public Map<String, List<String>> nodeToSourceTopics() {
@@ -1384,6 +1409,14 @@ public class InternalTopologyBuilder {
     }
 
     public synchronized Collection<Set<String>> copartitionGroups() {
+        return copartitionGroups(false);
+    }
+
+    /**
+     * @param includePatterns if true, a source node with a pattern subscription contributes the pattern string to
+     *                        its copartition group, in place of the topics matched by the pattern.
+     */
+    public synchronized Collection<Set<String>> copartitionGroups(final boolean includePatterns) {
         // compute transitive closures of copartitionGroups to relieve registering code to know all members
         // of a copartitionGroup at the same time
         final List<Set<String>> copartitionSourceTopics =
@@ -1392,7 +1425,7 @@ public class InternalTopologyBuilder {
                 .map(sourceGroup ->
                          sourceGroup
                              .stream()
-                             .flatMap(node -> maybeDecorateInternalSourceTopics(nodeToSourceTopics.get(node)).stream())
+                             .flatMap(node -> maybeDecorateInternalSourceTopics(sourceNamesOf(node, includePatterns)).stream())
                              .collect(Collectors.toSet())
                 ).collect(Collectors.toList());
 
@@ -1417,6 +1450,14 @@ public class InternalTopologyBuilder {
         }
         final Set<Set<String>> uniqueCopartitionGroups = new HashSet<>(topicsToCopartitionGroup.values());
         return List.copyOf(uniqueCopartitionGroups);
+    }
+
+    private List<String> sourceNamesOf(final String node, final boolean includePatterns) {
+        final List<String> topics = nodeToSourceTopics.get(node);
+        if (topics == null && includePatterns && nodeToSourcePatterns.containsKey(node)) {
+            return List.of(nodeToSourcePatterns.get(node).pattern());
+        }
+        return topics;
     }
 
     private List<String> maybeDecorateInternalSourceTopics(final Collection<String> sourceTopics) {
@@ -2024,6 +2065,8 @@ public class InternalTopologyBuilder {
     public static class TopicsInfo {
         public final Set<String> sinkTopics;
         public final Set<String> sourceTopics;
+        /** The regular expressions of the pattern subscriptions of the subtopology. */
+        public final Set<String> sourceTopicRegexes;
         public final Map<String, InternalTopicConfig> stateChangelogTopics;
         public final Map<String, InternalTopicConfig> repartitionSourceTopics;
 
@@ -2031,8 +2074,17 @@ public class InternalTopologyBuilder {
                    final Set<String> sourceTopics,
                    final Map<String, InternalTopicConfig> repartitionSourceTopics,
                    final Map<String, InternalTopicConfig> stateChangelogTopics) {
+            this(sinkTopics, sourceTopics, Set.of(), repartitionSourceTopics, stateChangelogTopics);
+        }
+
+        TopicsInfo(final Set<String> sinkTopics,
+                   final Set<String> sourceTopics,
+                   final Set<String> sourceTopicRegexes,
+                   final Map<String, InternalTopicConfig> repartitionSourceTopics,
+                   final Map<String, InternalTopicConfig> stateChangelogTopics) {
             this.sinkTopics = sinkTopics;
             this.sourceTopics = sourceTopics;
+            this.sourceTopicRegexes = sourceTopicRegexes;
             this.stateChangelogTopics = stateChangelogTopics;
             this.repartitionSourceTopics = repartitionSourceTopics;
         }

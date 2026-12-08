@@ -97,6 +97,8 @@ import org.apache.kafka.coordinator.group.generated.StreamsGroupMemberMetadataKe
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMemberMetadataValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMetadataKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMetadataValue;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexKey;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMemberKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMemberValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataKey;
@@ -1825,6 +1827,13 @@ public class GroupMetadataManagerTestContext {
                 groupMetadataManager.replay(
                     (StreamsGroupTopologyKey) key,
                     (StreamsGroupTopologyValue) messageOrNull(value)
+                );
+                break;
+
+            case STREAMS_GROUP_RESOLVED_REGEX:
+                groupMetadataManager.replay(
+                    (StreamsGroupResolvedRegexKey) key,
+                    (StreamsGroupResolvedRegexValue) messageOrNull(value)
                 );
                 break;
 

@@ -37,16 +37,26 @@ import java.util.Set;
  *                                source topics with an unequal number of partitions (e.g., one
  *                                topic has 3 partitions and another has 5 and both are used in a
  *                                merge).
- * @param sourceTopics            The source topics of the subtopology.
+ * @param sourceTopics            The source topics of the subtopology, including the topics that its regular expressions resolve to.
  * @param repartitionSourceTopics The repartition source topics of the subtopology.
  * @param repartitionSinkTopics   The repartition sink topics of the subtopology.
  * @param stateChangelogTopics    The state changelog topics of the subtopology.
+ * @param sourceTopicRegexes      The regular expressions that identify some of the source topics of the subtopology.
  */
 public record ConfiguredSubtopology(int numberOfTasks,
                                     Set<String> sourceTopics,
                                     Map<String, ConfiguredInternalTopic> repartitionSourceTopics,
                                     Set<String> repartitionSinkTopics,
-                                    Map<String, ConfiguredInternalTopic> stateChangelogTopics) {
+                                    Map<String, ConfiguredInternalTopic> stateChangelogTopics,
+                                    Set<String> sourceTopicRegexes) {
+
+    public ConfiguredSubtopology(int numberOfTasks,
+                                 Set<String> sourceTopics,
+                                 Map<String, ConfiguredInternalTopic> repartitionSourceTopics,
+                                 Set<String> repartitionSinkTopics,
+                                 Map<String, ConfiguredInternalTopic> stateChangelogTopics) {
+        this(numberOfTasks, sourceTopics, repartitionSourceTopics, repartitionSinkTopics, stateChangelogTopics, Set.of());
+    }
 
     public ConfiguredSubtopology {
         if (numberOfTasks <= 0) {
@@ -56,6 +66,7 @@ public record ConfiguredSubtopology(int numberOfTasks,
         Objects.requireNonNull(repartitionSourceTopics, "repartitionSourceTopics can't be null");
         Objects.requireNonNull(repartitionSinkTopics, "repartitionSinkTopics can't be null");
         Objects.requireNonNull(stateChangelogTopics, "stateChangelogTopics can't be null");
+        Objects.requireNonNull(sourceTopicRegexes, "sourceTopicRegexes can't be null");
     }
 
     public StreamsGroupDescribeResponseData.Subtopology asStreamsGroupDescribeSubtopology(String subtopologyId) {

@@ -83,7 +83,8 @@ public class StreamsMembershipManager implements RequestManager {
             Collections.emptyMap(),
             Collections.emptyMap(),
             Collections.emptyMap(),
-            false
+            false,
+            0L
         );
 
         public final long localEpoch;
@@ -91,17 +92,22 @@ public class StreamsMembershipManager implements RequestManager {
         public final Map<String, SortedSet<Integer>> standbyTasks;
         public final Map<String, SortedSet<Integer>> warmupTasks;
         public final boolean isGroupReady;
+        // Hash of the resolved source topics that the assignment was computed against; a change forces
+        // reconciliation even when the tasks are the same, as the partitions of the tasks change.
+        public final long resolutionHash;
 
         public LocalAssignment(final long localEpoch,
                                final Map<String, SortedSet<Integer>> activeTasks,
                                final Map<String, SortedSet<Integer>> standbyTasks,
                                final Map<String, SortedSet<Integer>> warmupTasks,
-                               final boolean isGroupReady) {
+                               final boolean isGroupReady,
+                               final long resolutionHash) {
             this.localEpoch = localEpoch;
             this.activeTasks = activeTasks;
             this.standbyTasks = standbyTasks;
             this.warmupTasks = warmupTasks;
             this.isGroupReady = isGroupReady;
+            this.resolutionHash = resolutionHash;
             if (localEpoch == NONE_EPOCH &&
                     (!activeTasks.isEmpty() || !standbyTasks.isEmpty() || !warmupTasks.isEmpty())) {
                 throw new IllegalArgumentException("Local epoch must be set if tasks are assigned.");
@@ -111,18 +117,20 @@ public class StreamsMembershipManager implements RequestManager {
         Optional<LocalAssignment> updateWith(final Map<String, SortedSet<Integer>> activeTasks,
                                              final Map<String, SortedSet<Integer>> standbyTasks,
                                              final Map<String, SortedSet<Integer>> warmupTasks,
-                                             final boolean isGroupReady) {
+                                             final boolean isGroupReady,
+                                             final long resolutionHash) {
             if (localEpoch != NONE_EPOCH &&
                     activeTasks.equals(this.activeTasks) &&
                     standbyTasks.equals(this.standbyTasks) &&
                     warmupTasks.equals(this.warmupTasks) &&
-                    isGroupReady == this.isGroupReady
+                    isGroupReady == this.isGroupReady &&
+                    resolutionHash == this.resolutionHash
             ) {
                 return Optional.empty();
             }
 
             long nextLocalEpoch = localEpoch + 1;
-            return Optional.of(new LocalAssignment(nextLocalEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady));
+            return Optional.of(new LocalAssignment(nextLocalEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, resolutionHash));
         }
 
         @Override
@@ -133,6 +141,7 @@ public class StreamsMembershipManager implements RequestManager {
                 ", standbyTasks=" + standbyTasks +
                 ", warmupTasks=" + warmupTasks +
                 ", isGroupReady=" + isGroupReady +
+                ", resolutionHash=" + resolutionHash +
                 '}';
         }
 
@@ -145,12 +154,13 @@ public class StreamsMembershipManager implements RequestManager {
                 Objects.equals(activeTasks, that.activeTasks) &&
                 Objects.equals(standbyTasks, that.standbyTasks) &&
                 Objects.equals(warmupTasks, that.warmupTasks) &&
-                isGroupReady == that.isGroupReady;
+                isGroupReady == that.isGroupReady &&
+                resolutionHash == that.resolutionHash;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(localEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady);
+            return Objects.hash(localEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, resolutionHash);
         }
     }
 
@@ -440,6 +450,9 @@ public class StreamsMembershipManager implements RequestManager {
      */
     public void applyAssignment(Set<TopicPartition> assignedPartitions, Set<TopicPartition> addedPartitions) {
         subscriptionState.assignFromSubscribedAwaitingCallback(assignedPartitions, addedPartitions);
+        // Topics matched by a regular expression are not named in the subscription, but the consumer only fetches
+        // from and keeps metadata for subscribed topics.
+        subscriptionState.subscribeToAssignedTopics(assignedPartitions);
         notifyAssignmentChange(assignedPartitions);
     }
 
@@ -792,9 +805,9 @@ public class StreamsMembershipManager implements RequestManager {
         } else if (responseData.activeTasks() != null || responseData.standbyTasks() != null || responseData.warmupTasks() != null) {
             throw new IllegalStateException("Invalid response data, task collections must be all null or all non-null: "
                 + responseData);
-        } else if (isGroupReady != targetAssignment.isGroupReady) {
-            // If the client did not provide a new assignment, but the group is now ready or not ready anymore, so
-            // update the target assignment and reconcile it.
+        } else if (isTargetAssignmentOutdated(isGroupReady)) {
+            // If the client did not provide a new assignment, but the group is now ready or not ready anymore, or the
+            // source topics matched by the regular expressions changed, update the target assignment and reconcile it.
             processAssignmentReceived(
                 targetAssignment.activeTasks,
                 targetAssignment.standbyTasks,
@@ -802,6 +815,11 @@ public class StreamsMembershipManager implements RequestManager {
                 isGroupReady
             );
         }
+    }
+
+    private boolean isTargetAssignmentOutdated(final boolean isGroupReady) {
+        return isGroupReady != targetAssignment.isGroupReady
+            || streamsRebalanceData.resolvedSourceTopics().hash() != targetAssignment.resolutionHash;
     }
 
     /**
@@ -819,6 +837,7 @@ public class StreamsMembershipManager implements RequestManager {
                     case MISSING_SOURCE_TOPICS:
                     case MISSING_INTERNAL_TOPICS:
                     case INCORRECTLY_PARTITIONED_TOPICS:
+                    case AMBIGUOUS_SOURCE_TOPICS:
                         return false;
                     case ASSIGNMENT_DELAYED:
                         assignmentDelayed = true;
@@ -1129,7 +1148,8 @@ public class StreamsMembershipManager implements RequestManager {
                                                           Map<String, SortedSet<Integer>> standbyTasks,
                                                           Map<String, SortedSet<Integer>> warmupTasks,
                                                           boolean isGroupReady) {
-        targetAssignment.updateWith(activeTasks, standbyTasks, warmupTasks, isGroupReady)
+        targetAssignment.updateWith(activeTasks, standbyTasks, warmupTasks, isGroupReady,
+                streamsRebalanceData.resolvedSourceTopics().hash())
             .ifPresent(updatedAssignment -> {
                 log.debug("Target assignment updated from {} to {}. Member will reconcile it on the next poll.",
                     targetAssignment, updatedAssignment);
@@ -1205,7 +1225,10 @@ public class StreamsMembershipManager implements RequestManager {
         ownedTopicPartitionsFromSubscriptionState.addAll(subscriptionState.assignedPartitions());
         SortedSet<TopicPartition> ownedTopicPartitionsFromAssignedTasks =
             topicPartitionsForActiveTasks(currentAssignment.activeTasks);
-        if (!ownedTopicPartitionsFromAssignedTasks.equals(ownedTopicPartitionsFromSubscriptionState)) {
+        // With regular expressions the topics of the tasks change with the resolution, so the partitions that the
+        // tasks had when they were assigned cannot be recomputed.
+        if (!hasSourceTopicRegexes()
+            && !ownedTopicPartitionsFromAssignedTasks.equals(ownedTopicPartitionsFromSubscriptionState)) {
             throw new IllegalStateException("Owned partitions from subscription state and owned partitions from " +
                 "assigned active tasks are not equal. " +
                 "Owned partitions from subscription state: " + ownedTopicPartitionsFromSubscriptionState + ", " +
@@ -1219,7 +1242,7 @@ public class StreamsMembershipManager implements RequestManager {
 
         final CompletableFuture<Void> tasksRevokedAndAssigned = tasksRevoked.thenCompose(__ -> {
             if (!maybeAbortReconciliation()) {
-                return assignTasks(assignedActiveTasks, ownedActiveTasks, assignedStandbyTasks, assignedWarmupTasks, isGroupReady);
+                return assignTasks(assignedActiveTasks, ownedTopicPartitionsFromSubscriptionState, assignedStandbyTasks, assignedWarmupTasks, isGroupReady);
             }
             return CompletableFuture.completedFuture(null);
         });
@@ -1270,7 +1293,7 @@ public class StreamsMembershipManager implements RequestManager {
     }
 
     private CompletableFuture<Void> assignTasks(final SortedSet<StreamsRebalanceData.TaskId> activeTasksToAssign,
-                                                final SortedSet<StreamsRebalanceData.TaskId> ownedActiveTasks,
+                                                final SortedSet<TopicPartition> ownedPartitions,
                                                 final SortedSet<StreamsRebalanceData.TaskId> standbyTasksToAssign,
                                                 final SortedSet<StreamsRebalanceData.TaskId> warmupTasksToAssign,
                                                 final boolean isGroupReady) {
@@ -1288,7 +1311,7 @@ public class StreamsMembershipManager implements RequestManager {
 
         final SortedSet<TopicPartition> partitionsToAssign = topicPartitionsForActiveTasks(activeTasksToAssign);
         final SortedSet<TopicPartition> partitionsToAssignNotPreviouslyOwned =
-            partitionsToAssignNotPreviouslyOwned(partitionsToAssign, topicPartitionsForActiveTasks(ownedActiveTasks));
+            partitionsToAssignNotPreviouslyOwned(partitionsToAssign, ownedPartitions);
 
         // Enqueue event to app thread to apply assignment within poll() and invoke callback.
         // The app thread will trigger ApplyAssignmentEvent to update subscription state on background thread.
@@ -1339,15 +1362,39 @@ public class StreamsMembershipManager implements RequestManager {
         return assignedPartitionsNotPreviouslyOwned;
     }
 
+    /**
+     * A task of a subtopology that reads from topics matched by a regular expression only reads the partitions that
+     * exist: a matched topic with fewer partitions than the task's partition id contributes nothing to that task.
+     * Topics named in the topology and repartition topics are assumed to have the partitions of every task.
+     */
+    private boolean hasSourceTopicRegexes() {
+        return streamsRebalanceData.subtopologies().values().stream().anyMatch(s -> !s.sourceTopicRegexes().isEmpty());
+    }
+
+    private boolean hasPartition(final String subtopologyId, final String topic, final int partitionId) {
+        if (streamsRebalanceData.subtopologies().get(subtopologyId).sourceTopicRegexes().isEmpty()) {
+            return true;
+        }
+        final Integer numPartitions = sourceTopicsWithPartitionCount(subtopologyId).get(topic);
+        return numPartitions == null || partitionId < numPartitions;
+    }
+
+    private Map<String, Integer> sourceTopicsWithPartitionCount(final String subtopologyId) {
+        return streamsRebalanceData.resolvedSourceTopics()
+            .sourceTopics(subtopologyId, streamsRebalanceData.subtopologies().get(subtopologyId));
+    }
+
     private SortedSet<TopicPartition> topicPartitionsForActiveTasks(final Map<String, SortedSet<Integer>> activeTasks) {
         final SortedSet<TopicPartition> topicPartitions = new TreeSet<>(TOPIC_PARTITION_COMPARATOR);
         activeTasks.forEach((subtopologyId, partitionIds) ->
             Stream.concat(
-                streamsRebalanceData.subtopologies().get(subtopologyId).sourceTopics().stream(),
+                sourceTopicsWithPartitionCount(subtopologyId).keySet().stream(),
                 streamsRebalanceData.subtopologies().get(subtopologyId).repartitionSourceTopics().keySet().stream()
             ).forEach(topic -> {
                 for (final int partitionId : partitionIds) {
-                    topicPartitions.add(new TopicPartition(topic, partitionId));
+                    if (hasPartition(subtopologyId, topic, partitionId)) {
+                        topicPartitions.add(new TopicPartition(topic, partitionId));
+                    }
                 }
             })
         );
@@ -1358,11 +1405,13 @@ public class StreamsMembershipManager implements RequestManager {
         final SortedSet<TopicPartition> topicPartitions = new TreeSet<>(TOPIC_PARTITION_COMPARATOR);
         activeTasks.forEach(task ->
             Stream.concat(
-                streamsRebalanceData.subtopologies().get(task.subtopologyId()).sourceTopics().stream(),
+                sourceTopicsWithPartitionCount(task.subtopologyId()).keySet().stream(),
                 streamsRebalanceData.subtopologies().get(task.subtopologyId()).repartitionSourceTopics().keySet().stream()
-            ).forEach(topic ->
-                topicPartitions.add(new TopicPartition(topic, task.partitionId()))
-            )
+            ).forEach(topic -> {
+                if (hasPartition(task.subtopologyId(), topic, task.partitionId())) {
+                    topicPartitions.add(new TopicPartition(topic, task.partitionId()));
+                }
+            })
         );
         return topicPartitions;
     }

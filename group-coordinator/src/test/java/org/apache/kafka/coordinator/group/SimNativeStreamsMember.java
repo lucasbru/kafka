@@ -51,7 +51,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
      * Version 0 is the version of clients that do not support warm-up tasks and do not report their task offsets.
      */
     record Client(short heartbeatVersion, String rackId, Map<String, String> clientTags) {
-        static final Client DEFAULT = new Client((short) 1, null, Map.of());
+        static final Client DEFAULT = new Client((short) 2, null, Map.of());
     }
 
     /** The status code that only version 1 of the heartbeat supports. */
@@ -82,6 +82,13 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     final Map<TaskId, Long> stateDirectory;
     /** The stateful active tasks that the member has not restored yet. */
     final Set<TaskId> restoringActive = new TreeSet<>(TASK_ORDER);
+    /**
+     * The hash of the resolved source topics that the member received last, or 0 if it has none. The member echoes it
+     * in every heartbeat.
+     */
+    long resolvedSourceTopicsHash;
+    /** The source topics of the subtopologies that use regular expressions with their partition counts, as last received. */
+    Map<Integer, Map<String, Integer>> resolvedSourceTopics = new TreeMap<>();
 
     SimNativeStreamsMember(
         Env env,
@@ -214,6 +221,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
             .setStandbyTasks(taskIds(ownedStandby))
             .setWarmupTasks(taskIds(ownedWarmup));
         if (memberEpoch == 0) request.setTopology(topology.toRequest());
+        if (client.heartbeatVersion() >= 2) request.setResolvedSourceTopicsHash(resolvedSourceTopicsHash);
         // The client reports its offsets when they change and at an interval, so a member that restores a task
         // reports at every heartbeat, and the others now and then.
         if (client.heartbeatVersion() >= 1 && (restoresTasks() || env.rng().nextInt(3) == 0)) reportOffsets(request);
@@ -306,6 +314,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
                 memberEpoch = response.memberEpoch();
                 heartbeatIntervalMs = response.heartbeatIntervalMs();
                 checkSupported(response);
+                receiveResolvedSourceTopics(response);
                 if (response.activeTasks() != null) {
                     Set<TaskId> active = tasks(response.activeTasks());
                     Set<TaskId> standby = tasks(response.standbyTasks());
@@ -371,6 +380,38 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     }
 
     /**
+     * Keeps the resolved source topics of the response. The coordinator sends them when the hash that the member
+     * echoed differs from the one of the group, so a response with a hash that the member does not hold must carry
+     * the topics.
+     */
+    private void receiveResolvedSourceTopics(StreamsGroupHeartbeatResponseData response) {
+        if (client.heartbeatVersion() < 2) {
+            if (response.resolvedSourceTopics() != null || response.resolvedSourceTopicsHash() != 0) {
+                env.violation("unsupported-resolution", name + " uses heartbeat version " + client.heartbeatVersion() +
+                    " but gets resolved source topics");
+            }
+            return;
+        }
+        if (response.resolvedSourceTopics() != null) {
+            Map<Integer, Map<String, Integer>> topics = new TreeMap<>();
+            response.resolvedSourceTopics().forEach(subtopology -> {
+                Map<String, Integer> partitions = new TreeMap<>();
+                subtopology.topics().forEach(topic -> partitions.put(topic.topic(), topic.numPartitions()));
+                topics.put(Integer.parseInt(subtopology.subtopologyId()), partitions);
+            });
+            if (!topics.equals(resolvedSourceTopics)) {
+                env.trace(name + " gets resolved source topics " + topics);
+                env.count("resolution-changed");
+            }
+            resolvedSourceTopics = topics;
+            resolvedSourceTopicsHash = response.resolvedSourceTopicsHash();
+        } else if (response.resolvedSourceTopicsHash() != 0 && response.resolvedSourceTopicsHash() != resolvedSourceTopicsHash) {
+            env.violation("resolution-not-delivered", name + " holds the resolved source topics with hash " + resolvedSourceTopicsHash +
+                " but the response has hash " + response.resolvedSourceTopicsHash() + " without the topics");
+        }
+    }
+
+    /**
      * StreamsMembershipManager#onFenced: the member releases its tasks and rejoins with epoch 0.
      */
     private void onFenced(Errors error) {
@@ -385,6 +426,8 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         targetStandby = new TreeSet<>(TASK_ORDER);
         targetWarmup = new TreeSet<>(TASK_ORDER);
         memberEpoch = 0;
+        resolvedSourceTopicsHash = 0;
+        resolvedSourceTopics = new TreeMap<>();
         scheduleHeartbeat(0);
     }
 

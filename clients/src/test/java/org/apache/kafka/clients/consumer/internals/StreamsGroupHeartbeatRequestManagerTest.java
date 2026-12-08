@@ -87,6 +87,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -2986,6 +2987,136 @@ class StreamsGroupHeartbeatRequestManagerTest {
             assertEquals(RECEIVED_HEARTBEAT_INTERVAL_MS, streamsRebalanceData.heartbeatIntervalMs());
             assertEquals(RECEIVED_TASK_OFFSET_INTERVAL_MS, streamsRebalanceData.taskOffsetIntervalMs());
             assertEquals(RECEIVED_ACCEPTABLE_RECOVERY_LAG, streamsRebalanceData.acceptableRecoveryLag());
+        }
+    }
+
+    private static StreamsRebalanceData regexRebalanceData() {
+        final StreamsRebalanceData.Subtopology regexSubtopology = new StreamsRebalanceData.Subtopology(
+            Set.of("explicit"),
+            Set.of("topic-.*", "other-.*"),
+            Set.of(),
+            Map.of(),
+            Map.of(),
+            List.of(Set.of("explicit", "topic-.*"))
+        );
+        return new StreamsRebalanceData(
+            PROCESS_ID,
+            Optional.of(ENDPOINT),
+            Optional.of(RACK_ID),
+            Map.of("0", regexSubtopology),
+            CLIENT_TAGS,
+            Map::of,
+            Map::of
+        );
+    }
+
+    @Test
+    public void testRegexesAndCopartitionRegexIndexesSentWhenJoining() {
+        final StreamsRebalanceData regexData = regexRebalanceData();
+        final StreamsGroupHeartbeatRequestManager.HeartbeatState heartbeatState =
+            new StreamsGroupHeartbeatRequestManager.HeartbeatState(regexData, membershipManager, 1000, time);
+        when(membershipManager.state()).thenReturn(MemberState.JOINING);
+
+        final StreamsGroupHeartbeatRequestData.Subtopology subtopology =
+            heartbeatState.buildRequestData().topology().subtopologies().get(0);
+
+        assertEquals(List.of("explicit"), subtopology.sourceTopics());
+        assertEquals(List.of("other-.*", "topic-.*"), subtopology.sourceTopicRegex());
+        assertEquals(
+            List.of(new StreamsGroupHeartbeatRequestData.CopartitionGroup()
+                .setSourceTopics(List.of((short) 0))
+                .setSourceTopicRegex(List.of((short) 1))),
+            subtopology.copartitionGroups()
+        );
+    }
+
+    @Test
+    public void testResolvedSourceTopicsHashIsEchoedInEveryRequest() {
+        final StreamsRebalanceData regexData = regexRebalanceData();
+        final StreamsGroupHeartbeatRequestManager.HeartbeatState heartbeatState =
+            new StreamsGroupHeartbeatRequestManager.HeartbeatState(regexData, membershipManager, 1000, time);
+        when(membershipManager.state()).thenReturn(MemberState.STABLE);
+
+        assertEquals(0L, heartbeatState.buildRequestData().resolvedSourceTopicsHash());
+
+        regexData.setResolvedSourceTopics(new StreamsRebalanceData.ResolvedSourceTopics(42L, Map.of("0", Map.of("topic-a", 3))));
+
+        assertEquals(42L, heartbeatState.buildRequestData().resolvedSourceTopicsHash());
+    }
+
+    @Test
+    public void testResolvedSourceTopicsStoredBeforeMembershipManagerProcessesResponse() {
+        final StreamsRebalanceData regexData = regexRebalanceData();
+        try (
+            final MockedConstruction<HeartbeatRequestState> ignored = mockConstruction(
+                HeartbeatRequestState.class,
+                (mock, context) -> when(mock.canSendRequest(time.milliseconds())).thenReturn(true))
+        ) {
+            final StreamsGroupHeartbeatRequestManager heartbeatRequestManager = new StreamsGroupHeartbeatRequestManager(
+                LOG_CONTEXT, time, config, coordinatorRequestManager, membershipManager, backgroundEventHandler, metrics, regexData);
+            when(coordinatorRequestManager.coordinator()).thenReturn(Optional.of(coordinatorNode));
+            when(membershipManager.groupId()).thenReturn(GROUP_ID);
+            when(membershipManager.memberId()).thenReturn(MEMBER_ID);
+            when(membershipManager.memberEpoch()).thenReturn(MEMBER_EPOCH);
+            when(membershipManager.groupInstanceId()).thenReturn(Optional.of(INSTANCE_ID));
+            final AtomicReference<StreamsRebalanceData.ResolvedSourceTopics> seenByMembershipManager = new AtomicReference<>();
+            doAnswer(invocation -> {
+                seenByMembershipManager.set(regexData.resolvedSourceTopics());
+                return null;
+            }).when(membershipManager).onHeartbeatSuccess(any());
+
+            final StreamsGroupHeartbeatResponseData responseData = new StreamsGroupHeartbeatResponseData()
+                .setMemberEpoch(MEMBER_EPOCH)
+                .setHeartbeatIntervalMs((int) RECEIVED_HEARTBEAT_INTERVAL_MS)
+                .setResolvedSourceTopicsHash(42L)
+                .setResolvedSourceTopics(List.of(
+                    new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
+                        .setSubtopologyId("0")
+                        .setTopics(List.of(
+                            new StreamsGroupHeartbeatResponseData.TopicPartitionCount().setTopic("explicit").setNumPartitions(2),
+                            new StreamsGroupHeartbeatResponseData.TopicPartitionCount().setTopic("topic-a").setNumPartitions(3)
+                        ))
+                ));
+            completeSuccessfulHeartbeat(heartbeatRequestManager, new ClientResponse(
+                new RequestHeader(ApiKeys.STREAMS_GROUP_HEARTBEAT, (short) 2, "", 1),
+                null, "-1", time.milliseconds(), time.milliseconds(), false, null, null,
+                new StreamsGroupHeartbeatResponse(responseData)));
+
+            final StreamsRebalanceData.ResolvedSourceTopics expected = new StreamsRebalanceData.ResolvedSourceTopics(
+                42L, Map.of("0", Map.of("explicit", 2, "topic-a", 3)));
+            assertEquals(expected, seenByMembershipManager.get());
+            assertEquals(Map.of("explicit", 2, "topic-a", 3), regexData.resolvedSourceTopics().sourceTopics("0", regexData.subtopologies().get("0")));
+        }
+    }
+
+    @Test
+    public void testResolvedSourceTopicsKeptWhenResponseCarriesOnlyHash() {
+        final StreamsRebalanceData regexData = regexRebalanceData();
+        final StreamsRebalanceData.ResolvedSourceTopics resolved =
+            new StreamsRebalanceData.ResolvedSourceTopics(42L, Map.of("0", Map.of("topic-a", 3)));
+        regexData.setResolvedSourceTopics(resolved);
+        try (
+            final MockedConstruction<HeartbeatRequestState> ignored = mockConstruction(
+                HeartbeatRequestState.class,
+                (mock, context) -> when(mock.canSendRequest(time.milliseconds())).thenReturn(true))
+        ) {
+            final StreamsGroupHeartbeatRequestManager heartbeatRequestManager = new StreamsGroupHeartbeatRequestManager(
+                LOG_CONTEXT, time, config, coordinatorRequestManager, membershipManager, backgroundEventHandler, metrics, regexData);
+            when(coordinatorRequestManager.coordinator()).thenReturn(Optional.of(coordinatorNode));
+            when(membershipManager.groupId()).thenReturn(GROUP_ID);
+            when(membershipManager.memberId()).thenReturn(MEMBER_ID);
+            when(membershipManager.memberEpoch()).thenReturn(MEMBER_EPOCH);
+            when(membershipManager.groupInstanceId()).thenReturn(Optional.of(INSTANCE_ID));
+
+            completeSuccessfulHeartbeat(heartbeatRequestManager, new ClientResponse(
+                new RequestHeader(ApiKeys.STREAMS_GROUP_HEARTBEAT, (short) 2, "", 1),
+                null, "-1", time.milliseconds(), time.milliseconds(), false, null, null,
+                new StreamsGroupHeartbeatResponse(new StreamsGroupHeartbeatResponseData()
+                    .setMemberEpoch(MEMBER_EPOCH)
+                    .setHeartbeatIntervalMs((int) RECEIVED_HEARTBEAT_INTERVAL_MS)
+                    .setResolvedSourceTopicsHash(42L))));
+
+            assertEquals(resolved, regexData.resolvedSourceTopics());
         }
     }
 

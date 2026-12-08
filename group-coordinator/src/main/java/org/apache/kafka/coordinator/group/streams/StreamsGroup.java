@@ -37,6 +37,7 @@ import org.apache.kafka.coordinator.group.OffsetExpirationConditionImpl;
 import org.apache.kafka.coordinator.group.TargetAssignmentMetadata;
 import org.apache.kafka.coordinator.group.Utils;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue;
+import org.apache.kafka.coordinator.group.modern.consumer.ResolvedRegularExpression;
 import org.apache.kafka.coordinator.group.streams.assignor.AssignmentConfigsImpl;
 import org.apache.kafka.coordinator.group.streams.topics.ConfiguredTopology;
 import org.apache.kafka.coordinator.group.streams.topics.EndpointToPartitionsManager;
@@ -58,6 +59,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import static org.apache.kafka.coordinator.group.streams.StreamsGroup.StreamsGroupState.ASSIGNING;
 import static org.apache.kafka.coordinator.group.streams.StreamsGroup.StreamsGroupState.DEAD;
@@ -302,6 +304,12 @@ public class StreamsGroup implements Group {
     private final TimelineObject<AssignmentConfigsImpl> lastAssignmentConfigs;
 
     /**
+     * The topics that the regular expressions of the topology resolved to, by regular expression. The resolution is persisted, so that
+     * a group that is loaded by another coordinator keeps its configuration until the regular expressions are resolved again.
+     */
+    private final TimelineHashMap<String, ResolvedRegularExpression> resolvedRegularExpressions;
+
+    /**
      * The metadata refresh deadline. It consists of a timestamp in milliseconds together with the group epoch at the time of setting it.
      * The metadata refresh time is considered as a soft state (read that it is not stored in a timeline data structure). It is like this
      * because it is not persisted to the log. The group epoch is here to ensure that the metadata refresh deadline is invalidated if the
@@ -364,6 +372,7 @@ public class StreamsGroup implements Group {
         this.topology = new TimelineObject<>(snapshotRegistry, Optional.empty());
         this.configuredTopology = new TimelineObject<>(snapshotRegistry, Optional.empty());
         this.lastAssignmentConfigs = new TimelineObject<>(snapshotRegistry, AssignmentConfigsImpl.DEFAULT);
+        this.resolvedRegularExpressions = new TimelineHashMap<>(snapshotRegistry, 0);
     }
 
     /**
@@ -419,6 +428,84 @@ public class StreamsGroup implements Group {
         this.configuredTopology.set(Optional.ofNullable(configuredTopology));
         // Clear endpoint cache since subtopology source topics may have changed
         endpointToPartitionsCache.clear();
+    }
+
+    /**
+     * Sets the topics that a regular expression of the topology resolved to.
+     *
+     * @param regex    The regular expression.
+     * @param resolved The resolution, or null to remove it.
+     */
+    public void updateResolvedRegularExpression(String regex, ResolvedRegularExpression resolved) {
+        if (resolved == null) {
+            resolvedRegularExpressions.remove(regex);
+        } else {
+            resolvedRegularExpressions.put(regex, resolved);
+        }
+    }
+
+    public Optional<ResolvedRegularExpression> resolvedRegularExpression(String regex) {
+        return Optional.ofNullable(resolvedRegularExpressions.get(regex));
+    }
+
+    /**
+     * @return The resolution of the regular expressions of the topology, by regular expression.
+     */
+    public Map<String, ResolvedRegularExpression> resolvedRegularExpressions() {
+        return Collections.unmodifiableMap(resolvedRegularExpressions);
+    }
+
+    /**
+     * @return The topics that the regular expression resolved to, or no topics if it is not resolved.
+     */
+    public Set<String> resolvedTopics(String regex) {
+        ResolvedRegularExpression resolved = resolvedRegularExpressions.get(regex);
+        return resolved == null ? Set.of() : resolved.topics();
+    }
+
+    /**
+     * @return The time of the last resolution of the regular expressions, or 0 if none is resolved.
+     */
+    public long lastResolvedRegularExpressionRefreshTimeMs() {
+        return resolvedRegularExpressions.values().stream().mapToLong(ResolvedRegularExpression::timestamp).max().orElse(0L);
+    }
+
+    /**
+     * @return The version of the metadata image of the oldest resolution of the regular expressions, or -1 if none is resolved.
+     */
+    public long lastResolvedRegularExpressionVersion() {
+        return resolvedRegularExpressions.values().stream().mapToLong(ResolvedRegularExpression::version).min().orElse(-1L);
+    }
+
+    /**
+     * @param topology The topology of the group.
+     * @return The topics that the topology requires, including the ones that its regular expressions resolved to.
+     */
+    public Set<String> requiredTopics(StreamsTopology topology) {
+        return topology.requiredTopics(this::resolvedTopics);
+    }
+
+    /**
+     * Looks up the subtopology that reads a source topic, either because it names the topic or because one of its regular expressions
+     * resolved to it.
+     *
+     * @param topology  The topology of the group.
+     * @param topicName The topic name.
+     * @return The subtopology, or null if no subtopology reads the topic.
+     */
+    private StreamsGroupTopologyValue.Subtopology subtopologyOfSourceTopic(StreamsTopology topology, String topicName) {
+        StreamsGroupTopologyValue.Subtopology subtopology = topology.sourceTopicMap().get(topicName);
+        if (subtopology != null || resolvedRegularExpressions.isEmpty()) {
+            return subtopology;
+        }
+        for (StreamsGroupTopologyValue.Subtopology candidate : topology.subtopologies().values()) {
+            for (String regex : candidate.sourceTopicRegex()) {
+                if (resolvedTopics(regex).contains(topicName)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -1077,7 +1164,25 @@ public class StreamsGroup implements Group {
         Map<String, Long> topicHashCache,
         StreamsTopology topology
     ) {
-        Set<String> requiredTopicNames = topology.requiredTopics();
+        return computeMetadataHash(metadataImage, topicHashCache, topology, this::resolvedTopics);
+    }
+
+    /**
+     * Computes the metadata hash of the group for the given resolution of the regular expressions of the topology.
+     *
+     * @param metadataImage  The metadata image.
+     * @param topicHashCache The cache for the topic hashes.
+     * @param topology       The topology.
+     * @param resolvedTopics The topics that each regular expression resolves to.
+     * @return The metadata hash.
+     */
+    public long computeMetadataHash(
+        CoordinatorMetadataImage metadataImage,
+        Map<String, Long> topicHashCache,
+        StreamsTopology topology,
+        Function<String, Set<String>> resolvedTopics
+    ) {
+        Set<String> requiredTopicNames = topology.requiredTopics(resolvedTopics);
 
         Map<String, Long> topicHash = Utils.newHashMap(requiredTopicNames.size());
         requiredTopicNames.forEach(topicName -> {
@@ -1239,7 +1344,7 @@ public class StreamsGroup implements Group {
         if (maybeTopology.isEmpty()) {
             return false;
         }
-        return maybeTopology.get().sourceTopicMap().containsKey(topic);
+        return subtopologyOfSourceTopic(maybeTopology.get(), topic) != null;
     }
 
     /**
@@ -1260,6 +1365,10 @@ public class StreamsGroup implements Group {
 
         members().forEach((memberId, member) ->
             records.add(StreamsCoordinatorRecordHelpers.newStreamsGroupMemberTombstoneRecord(groupId(), memberId))
+        );
+
+        resolvedRegularExpressions.keySet().forEach(regex ->
+            records.add(StreamsCoordinatorRecordHelpers.newStreamsGroupResolvedRegexTombstoneRecord(groupId(), regex))
         );
 
         // The topology tombstone must precede the group epoch tombstone: replaying it unsubscribes
@@ -1742,7 +1851,7 @@ public class StreamsGroup implements Group {
         final TasksTupleWithEpochs tasksPendingRevocation = member.tasksPendingRevocation();
 
         return (topicName, topicId, partitionId) -> {
-            final StreamsGroupTopologyValue.Subtopology subtopology = streamsTopology.sourceTopicMap().get(topicName);
+            final StreamsGroupTopologyValue.Subtopology subtopology = subtopologyOfSourceTopic(streamsTopology, topicName);
             if (subtopology == null) {
                 throw new StaleMemberEpochException("Topic " + topicName + " is not in the topology.");
             }

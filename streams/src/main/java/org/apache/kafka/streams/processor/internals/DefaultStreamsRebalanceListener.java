@@ -168,7 +168,7 @@ public class DefaultStreamsRebalanceListener implements StreamsRebalanceListener
         return taskIdStream
             .collect(Collectors.toMap(
                 this::toTaskId,
-                task -> toTopicPartitions(task, streamsRebalanceData.subtopologies().get(task.subtopologyId()))
+                this::toTopicPartitions
             ));
     }
 
@@ -176,11 +176,17 @@ public class DefaultStreamsRebalanceListener implements StreamsRebalanceListener
         return new TaskId(Integer.parseInt(task.subtopologyId()), task.partitionId());
     }
 
-    private Set<TopicPartition> toTopicPartitions(final StreamsRebalanceData.TaskId task,
-                                                  final StreamsRebalanceData.Subtopology subTopology) {
+    private Set<TopicPartition> toTopicPartitions(final StreamsRebalanceData.TaskId task) {
+        final StreamsRebalanceData.Subtopology subTopology = streamsRebalanceData.subtopologies().get(task.subtopologyId());
+        final Map<String, Integer> resolvedTopics =
+            streamsRebalanceData.resolvedSourceTopics().sourceTopics(task.subtopologyId(), subTopology);
+        // Topics matched by a regular expression can have fewer partitions than the task's partition id; those
+        // do not contribute a partition to the task.
+        final boolean usesRegexes = !subTopology.sourceTopicRegexes().isEmpty();
         return
             Stream.concat(
-                    subTopology.sourceTopics().stream(),
+                    resolvedTopics.keySet().stream()
+                        .filter(t -> !usesRegexes || task.partitionId() < resolvedTopics.get(t)),
                     subTopology.repartitionSourceTopics().keySet().stream()
                 )
                 .map(t -> new TopicPartition(t, task.partitionId()))

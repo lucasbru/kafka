@@ -104,6 +104,7 @@ public class DefaultStreamsRebalanceListenerTest {
                 Set.of("source" + subtopologyId), Set.of(), Map.of(), Map.of(), Set.of()));
         }
         when(streamsRebalanceData.subtopologies()).thenReturn(subtopologies);
+        when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(StreamsRebalanceData.ResolvedSourceTopics.NONE);
         return streamsRebalanceData;
     }
 
@@ -197,6 +198,7 @@ public class DefaultStreamsRebalanceListenerTest {
                 Set.of()
             )
         ));
+        when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(StreamsRebalanceData.ResolvedSourceTopics.NONE);
         createRebalanceListenerWithRebalanceData(streamsRebalanceData);
 
         final StreamsRebalanceData.Assignment assignment = new StreamsRebalanceData.Assignment(
@@ -225,6 +227,38 @@ public class DefaultStreamsRebalanceListenerTest {
         inOrder.verify(streamThread).setState(StreamThread.State.PARTITIONS_ASSIGNED);
         inOrder.verify(taskManager).handleRebalanceComplete();
         inOrder.verify(streamsRebalanceData).setReconciledAssignment(assignment);
+    }
+
+    @Test
+    void shouldAssignTheResolvedTopicsOfARegexSubtopologyThatHaveThePartition() {
+        final StreamsRebalanceData streamsRebalanceData = new StreamsRebalanceData(
+            UUID.randomUUID(),
+            Optional.empty(),
+            Optional.empty(),
+            Map.of("1", new StreamsRebalanceData.Subtopology(
+                Set.of("explicit"), Set.of("topic-.*"), Set.of(), Map.of(), Map.of(), Set.of())),
+            Map.of(),
+            Map::of,
+            Map::of
+        );
+        streamsRebalanceData.setResolvedSourceTopics(new StreamsRebalanceData.ResolvedSourceTopics(
+            5L, Map.of("1", Map.of("explicit", 2, "topic-a", 1))));
+        createRebalanceListenerWithRebalanceData(streamsRebalanceData);
+
+        defaultStreamsRebalanceListener.onTasksAssigned(new StreamsRebalanceData.Assignment(
+            Set.of(new StreamsRebalanceData.TaskId("1", 0), new StreamsRebalanceData.TaskId("1", 1)),
+            Set.of(),
+            Set.of(),
+            true
+        ));
+
+        verify(taskManager).handleAssignment(
+            Map.of(
+                new TaskId(1, 0), Set.of(new TopicPartition("explicit", 0), new TopicPartition("topic-a", 0)),
+                new TaskId(1, 1), Set.of(new TopicPartition("explicit", 1))
+            ),
+            Map.of()
+        );
     }
 
     @Test

@@ -388,12 +388,26 @@ public class Utils {
     static void throwIfRegularExpressionIsInvalid(
         String regex
     ) throws InvalidRegularExpression {
+        throwIfRegularExpressionIsInvalid(regex, "SubscribedTopicRegex");
+    }
+
+    /**
+     * Validates a regular expression.
+     *
+     * @param regex     The regular expression to validate.
+     * @param fieldName The name of the request field that holds the regular expression, for the error message.
+     * @throws InvalidRegularExpression if the regular expression is invalid.
+     */
+    static void throwIfRegularExpressionIsInvalid(
+        String regex,
+        String fieldName
+    ) throws InvalidRegularExpression {
         try {
             Pattern.compile(regex);
         } catch (PatternSyntaxException ex) {
             throw new InvalidRegularExpression(
-                String.format("SubscribedTopicRegex `%s` is not a valid regular expression: %s.",
-                    regex, ex.getDescription()));
+                String.format("%s `%s` is not a valid regular expression: %s.",
+                    fieldName, regex, ex.getDescription()));
         }
     }
 

@@ -28,7 +28,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
-import java.util.function.Function;
+import java.util.regex.Pattern;
 
 /**
  * The topology of the application in the {@link StreamsGroupSimulation}: its subtopologies, the source topics that
@@ -46,14 +46,45 @@ import java.util.function.Function;
 final class SimTopology {
 
     static final String DEFAULT_SHAPE = "repartition";
-    static final List<String> SHAPES = List.of(DEFAULT_SHAPE, "stateless", "stateful", "join", "fixed");
+    static final List<String> SHAPES = List.of(DEFAULT_SHAPE, "stateless", "stateful", "join", "fixed", "regex", "regexjoin");
+
+    /**
+     * The topics of the cluster as the topology sees them.
+     */
+    interface Topics {
+        /** The number of partitions of the topic, or empty if it does not exist. */
+        OptionalInt partitions(String topic);
+
+        /** The names of all topics. */
+        Set<String> names();
+
+        static Topics of(Map<String, Integer> partitions) {
+            return new Topics() {
+                @Override
+                public OptionalInt partitions(String topic) {
+                    Integer count = partitions.get(topic);
+                    return count == null ? OptionalInt.empty() : OptionalInt.of(count);
+                }
+
+                @Override
+                public Set<String> names() {
+                    return partitions.keySet();
+                }
+            };
+        }
+    }
 
     /**
      * A subtopology. Repartition source topics with a fixed partition count are in {@code fixedPartitions}.
      */
     record Subtopology(int id, List<String> sourceTopics, List<String> repartitionSourceTopics,
                        Map<String, Integer> fixedPartitions, List<String> repartitionSinkTopics, List<String> changelogTopics,
-                       List<List<String>> copartitionGroups) {
+                       List<List<String>> copartitionGroups, List<String> sourceTopicRegexes) {
+        Subtopology(int id, List<String> sourceTopics, List<String> repartitionSourceTopics, Map<String, Integer> fixedPartitions,
+                    List<String> repartitionSinkTopics, List<String> changelogTopics, List<List<String>> copartitionGroups) {
+            this(id, sourceTopics, repartitionSourceTopics, fixedPartitions, repartitionSinkTopics, changelogTopics, copartitionGroups, List.of());
+        }
+
         boolean stateful() {
             return !changelogTopics.isEmpty();
         }
@@ -61,13 +92,20 @@ final class SimTopology {
 
     final String shape;
     final List<Subtopology> subtopologies;
-    /** The source topics with their initial partition counts. */
+    /** The source topics that the topology names, with their initial partition counts. */
     final Map<String, Integer> sourceTopics;
+    /**
+     * The topics that the simulation creates and deletes over time, with the partition counts they start with. The
+     * topology reads those that match one of its regular expressions.
+     */
+    final Map<String, Integer> candidateTopics;
 
-    private SimTopology(String shape, List<Subtopology> subtopologies, Map<String, Integer> sourceTopics) {
+    private SimTopology(String shape, List<Subtopology> subtopologies, Map<String, Integer> sourceTopics,
+                        Map<String, Integer> candidateTopics) {
         this.shape = shape;
         this.subtopologies = subtopologies;
         this.sourceTopics = sourceTopics;
+        this.candidateTopics = candidateTopics;
     }
 
     /**
@@ -76,6 +114,7 @@ final class SimTopology {
      */
     static SimTopology of(String shape, int numPartitions, Random rng) {
         Map<String, Integer> sources = new LinkedHashMap<>();
+        Map<String, Integer> candidates = new LinkedHashMap<>();
         List<Subtopology> subtopologies = new ArrayList<>();
         switch (shape) {
             case DEFAULT_SHAPE:
@@ -122,20 +161,101 @@ final class SimTopology {
                 subtopologies.add(new Subtopology(1, List.of(), List.of("app-repartition"), Map.of("app-repartition", fixed), List.of(),
                     List.of("app-store-changelog"), List.of()));
                 break;
+            case "regex":
+                // The source topics of the first subtopology are identified by a regular expression. Topics that match
+                // it have different partition counts, and some topics do not match it.
+                for (int i = 0; i < 4; i++) candidates.put("in-" + i, 1 + rng.nextInt(6));
+                candidates.put("other-0", 1 + rng.nextInt(6));
+                subtopologies.add(new Subtopology(0, List.of(), List.of(), Map.of(), List.of("app-repartition"), List.of(),
+                    List.of(), List.of("in-.*")));
+                subtopologies.add(new Subtopology(1, List.of(), List.of("app-repartition"), Map.of(), List.of(),
+                    List.of("app-store-changelog"), List.of()));
+                break;
+            case "regexjoin":
+                // A join of a source topic that the topology names and the topics that a regular expression
+                // identifies, which must have the same number of partitions. A second subtopology reads a topic that
+                // the regular expression of the first one does not match.
+                sources.put("input", numPartitions);
+                sources.put("input2", 1 + rng.nextInt(6));
+                for (int i = 0; i < 3; i++) candidates.put("side-" + i, numPartitions);
+                candidates.put("other-0", 1 + rng.nextInt(6));
+                subtopologies.add(new Subtopology(0, List.of("input"), List.of(), Map.of(), List.of(),
+                    List.of("app-join-changelog"), List.of(List.of("input", "side-.*")), List.of("side-.*")));
+                subtopologies.add(new Subtopology(1, List.of("input2"), List.of(), Map.of(), List.of(), List.of(), List.of()));
+                break;
             default:
                 throw new IllegalArgumentException("Unknown topology shape " + shape);
         }
-        return new SimTopology(shape, subtopologies, sources);
+        return new SimTopology(shape, subtopologies, sources, candidates);
+    }
+
+    boolean hasRegexes() {
+        return subtopologies.stream().anyMatch(s -> !s.sourceTopicRegexes().isEmpty());
+    }
+
+    /**
+     * The topics that the subtopology reads from the topics that exist: the ones it names, if they exist, and the
+     * existing topics that match one of its regular expressions, except the internal topics of the topology.
+     */
+    Set<String> sources(Subtopology s, Topics topics) {
+        Set<String> result = new TreeSet<>();
+        s.sourceTopics().stream().filter(t -> topics.partitions(t).isPresent()).forEach(result::add);
+        result.addAll(regexMatches(s, topics));
+        return result;
+    }
+
+    private Set<String> regexMatches(Subtopology s, Topics topics) {
+        Set<String> internal = internalTopics();
+        Set<String> result = new TreeSet<>();
+        for (String regex : s.sourceTopicRegexes()) {
+            Pattern pattern = Pattern.compile(regex);
+            for (String topic : topics.names()) {
+                if (!internal.contains(topic) && pattern.matcher(topic).matches()) result.add(topic);
+            }
+        }
+        return result;
+    }
+
+    /** Whether the topic matches one of the regular expressions of the topology. */
+    boolean isCandidateForRegex(String topic) {
+        return subtopologies.stream().flatMap(s -> s.sourceTopicRegexes().stream()).anyMatch(regex -> Pattern.matches(regex, topic));
+    }
+
+    /**
+     * The topics that the regular expressions of the topology resolve to, by subtopology id.
+     */
+    Map<Integer, Set<String>> resolvedRegexTopics(Topics topics) {
+        Map<Integer, Set<String>> result = new TreeMap<>();
+        for (Subtopology s : subtopologies) {
+            if (!s.sourceTopicRegexes().isEmpty()) result.put(s.id(), regexMatches(s, topics));
+        }
+        return result;
     }
 
     boolean isStateful(int subtopology) {
         return subtopologies.stream().anyMatch(s -> s.id() == subtopology && s.stateful());
     }
 
-    /** The groups of co-partitioned source topics. */
-    List<List<String>> copartitionGroups() {
+    /**
+     * The groups of co-partitioned source topics that exist: the entries of a group that are regular expressions are
+     * replaced by the topics they match.
+     */
+    List<List<String>> copartitionGroups(Topics topics) {
         List<List<String>> groups = new ArrayList<>();
-        subtopologies.forEach(s -> groups.addAll(s.copartitionGroups()));
+        for (Subtopology s : subtopologies) {
+            for (List<String> group : s.copartitionGroups()) {
+                Set<String> members = new TreeSet<>();
+                for (String entry : group) {
+                    if (s.sourceTopicRegexes().contains(entry)) {
+                        members.addAll(regexMatches(new Subtopology(s.id(), List.of(), List.of(), Map.of(), List.of(), List.of(), List.of(),
+                            List.of(entry)), topics));
+                    } else {
+                        members.add(entry);
+                    }
+                }
+                groups.add(new ArrayList<>(members));
+            }
+        }
         return groups;
     }
 
@@ -152,9 +272,17 @@ final class SimTopology {
      * The partition counts that the internal topics need for the partition counts of the source topics, or empty if a
      * source topic is missing.
      */
-    Optional<Map<String, Integer>> internalTopicPartitions(Function<String, OptionalInt> partitions) {
+    Optional<Map<String, Integer>> internalTopicPartitions(Topics partitions) {
         for (String topic : sourceTopics.keySet()) {
-            if (partitions.apply(topic).isEmpty()) return Optional.empty();
+            if (partitions.partitions(topic).isEmpty()) return Optional.empty();
+        }
+        for (Subtopology s : subtopologies) {
+            for (String regex : s.sourceTopicRegexes()) {
+                if (regexMatches(new Subtopology(s.id(), List.of(), List.of(), Map.of(), List.of(), List.of(), List.of(), List.of(regex)),
+                    partitions).isEmpty()) {
+                    return Optional.empty();
+                }
+            }
         }
         Map<String, Integer> repartition = new TreeMap<>();
         subtopologies.forEach(s -> repartition.putAll(s.fixedPartitions()));
@@ -180,9 +308,9 @@ final class SimTopology {
         return Optional.of(result);
     }
 
-    private static OptionalInt maxSourcePartitions(Subtopology s, Function<String, OptionalInt> partitions, Map<String, Integer> repartition) {
+    private OptionalInt maxSourcePartitions(Subtopology s, Topics partitions, Map<String, Integer> repartition) {
         OptionalInt max = OptionalInt.empty();
-        for (String topic : s.sourceTopics()) max = max(max, partitions.apply(topic));
+        for (String topic : sources(s, partitions)) max = max(max, partitions.partitions(topic));
         for (String topic : s.repartitionSourceTopics()) {
             max = max(max, repartition.containsKey(topic) ? OptionalInt.of(repartition.get(topic)) : OptionalInt.empty());
         }
@@ -200,14 +328,14 @@ final class SimTopology {
      * ready with them: a source topic is missing, co-partitioned source topics have different partition counts, or an
      * internal topic is missing or does not have the partition count the topology needs.
      */
-    Optional<Map<Integer, Integer>> numTasks(Function<String, OptionalInt> partitions) {
+    Optional<Map<Integer, Integer>> numTasks(Topics partitions) {
         Optional<Map<String, Integer>> internal = internalTopicPartitions(partitions);
         if (internal.isEmpty()) return Optional.empty();
-        for (List<String> group : copartitionGroups()) {
-            if (group.stream().map(t -> partitions.apply(t).getAsInt()).distinct().count() > 1) return Optional.empty();
+        for (List<String> group : copartitionGroups(partitions)) {
+            if (group.stream().map(t -> partitions.partitions(t).getAsInt()).distinct().count() > 1) return Optional.empty();
         }
         for (Map.Entry<String, Integer> topic : internal.get().entrySet()) {
-            OptionalInt actual = partitions.apply(topic.getKey());
+            OptionalInt actual = partitions.partitions(topic.getKey());
             if (actual.isEmpty() || actual.getAsInt() != topic.getValue()) return Optional.empty();
         }
         Map<Integer, Integer> result = new TreeMap<>();
@@ -226,11 +354,15 @@ final class SimTopology {
             List<StreamsGroupHeartbeatRequestData.CopartitionGroup> copartitionGroups = new ArrayList<>();
             for (List<String> group : s.copartitionGroups()) {
                 copartitionGroups.add(new StreamsGroupHeartbeatRequestData.CopartitionGroup()
-                    .setSourceTopics(group.stream().map(t -> (short) s.sourceTopics().indexOf(t)).toList()));
+                    .setSourceTopics(group.stream().filter(t -> !s.sourceTopicRegexes().contains(t))
+                        .map(t -> (short) s.sourceTopics().indexOf(t)).toList())
+                    .setSourceTopicRegex(group.stream().filter(t -> s.sourceTopicRegexes().contains(t))
+                        .map(t -> (short) s.sourceTopicRegexes().indexOf(t)).toList()));
             }
             result.add(new StreamsGroupHeartbeatRequestData.Subtopology()
                 .setSubtopologyId(String.valueOf(s.id()))
                 .setSourceTopics(s.sourceTopics())
+                .setSourceTopicRegex(s.sourceTopicRegexes())
                 .setRepartitionSinkTopics(s.repartitionSinkTopics())
                 .setRepartitionSourceTopics(s.repartitionSourceTopics().stream().map(t -> new StreamsGroupHeartbeatRequestData.TopicInfo()
                     .setName(t)

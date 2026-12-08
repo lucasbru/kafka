@@ -180,4 +180,97 @@ public class StreamsGroupScenariosTest {
         sim.checkConvergenceNow();
         assertEquals(List.of(), sim.violations());
     }
+
+    private static StreamsGroupSimulation.Params regexParams(String shape, int numPartitions) {
+        StreamsGroupSimulation.Params params = StreamsGroupSimulation.Params.scripted(numPartitions);
+        params.topologyShape = shape;
+        // No topic matches the regular expression when the group starts, but a topic that does not match exists.
+        params.missingSourceTopic = true;
+        params.internalTopicsCreated = false;
+        return params;
+    }
+
+    /**
+     * The group starts when no topic matches the regular expression of its topology, so it has no tasks. Matching
+     * topics are created later, one of them with more partitions than the first one, and the first one is deleted.
+     * After each change, the members receive the new source topics and the tasks of the topics that exist.
+     */
+    @Test
+    public void testRegexTopicsCreatedAndDeleted() {
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(regexParams("regex", 3));
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.startInstance(1);
+        sim.at(10_000, "create in-0", () -> sim.createTopic("in-0", 3));
+        sim.at(40_000, "create in-1", () -> sim.createTopic("in-1", 5));
+        // The repartition topic that the coordinator had the broker create has the number of partitions of in-0.
+        sim.at(41_000, "repair topics", sim::repairTopics);
+        sim.at(70_000, "delete in-0", () -> sim.deleteTopic("in-0"));
+        sim.at(71_000, "repair topics", sim::repairTopics);
+        sim.runUntil(150_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
+
+    /**
+     * The coordinator moves right after a matching topic is created, and the new leader does not have the
+     * resolution that the previous one may have written. The new leader resolves the regular expression again.
+     */
+    @Test
+    public void testRegexResolutionAfterFailover() {
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(regexParams("regex", 3));
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.startInstance(1);
+        sim.at(10_000, "create in-0", () -> sim.createTopic("in-0", 3));
+        sim.at(25_000, "create in-1", () -> sim.createTopic("in-1", 3));
+        sim.at(25_500, "failover", () -> sim.failover(1, 1000, false));
+        sim.at(60_000, "create in-2", () -> sim.createTopic("in-2", 3));
+        sim.at(60_001, "failover", () -> sim.failover(2, 100, true));
+        sim.runUntil(150_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
+
+    /**
+     * A topic that matches the regular expression is created and deleted before the coordinator resolves the
+     * expression again, and another one is created after that.
+     */
+    @Test
+    public void testRegexTopicCreatedAndDeletedBetweenResolutions() {
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(regexParams("regex", 2));
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.at(10_000, "create in-0", () -> sim.createTopic("in-0", 2));
+        sim.at(10_300, "create in-1", () -> sim.createTopic("in-1", 4));
+        sim.at(10_600, "delete in-1", () -> sim.deleteTopic("in-1"));
+        sim.at(12_000, "create in-2", () -> sim.createTopic("in-2", 3));
+        // The repartition topic has the number of partitions of the topics that matched when it was created.
+        sim.at(30_000, "repair topics", sim::repairTopics);
+        sim.runUntil(100_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
+
+    /**
+     * Partitions are added to the source topic that is co-partitioned with the topics that the regular expression
+     * matches, so the group is not ready until the operator adds them to the other topics as well.
+     */
+    @Test
+    public void testRegexCopartitionedTopicGetsPartitions() {
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(regexParams("regexjoin", 2));
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.startInstance(1);
+        sim.at(5_000, "repair topics", sim::repairTopics);
+        sim.at(20_000, "create side-1", () -> sim.createTopic("side-1", 2));
+        sim.at(40_000, "add partitions to input", () -> sim.updateMetadata(sim.metadata.addPartitions("input", 4), "added partitions to input"));
+        sim.at(60_000, "repair topics", sim::repairTopics);
+        sim.runUntil(150_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
 }

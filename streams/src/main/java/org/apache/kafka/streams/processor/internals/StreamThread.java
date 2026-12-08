@@ -756,16 +756,18 @@ public class StreamThread extends Thread implements ProcessingThread {
         final long windowChangeLogAdditionalRetention = config.getLong(StreamsConfig.WINDOW_STORE_CHANGE_LOG_ADDITIONAL_RETENTION_MS_CONFIG);
 
         final Map<String, StreamsRebalanceData.Subtopology> subtopologies = new HashMap<>();
-        final Collection<Set<String>> copartitionGroups = internalTopologyBuilder.copartitionGroups();
+        final Collection<Set<String>> copartitionGroups = internalTopologyBuilder.copartitionGroups(true);
+        final Map<TopologyMetadata.Subtopology, InternalTopologyBuilder.TopicsInfo> topicsInfos =
+            internalTopologyBuilder.subtopologyToTopicsInfo(true);
 
-        final Set<String> allRepartitionSourceTopics = internalTopologyBuilder.subtopologyToTopicsInfo().values().stream()
+        final Set<String> allRepartitionSourceTopics = topicsInfos.values().stream()
             .flatMap(t -> t.repartitionSourceTopics.keySet().stream())
             .collect(Collectors.toSet());
 
-        for (final Map.Entry<TopologyMetadata.Subtopology, InternalTopologyBuilder.TopicsInfo> topicsInfoEntry : internalTopologyBuilder.subtopologyToTopicsInfo()
-            .entrySet()) {
+        for (final Map.Entry<TopologyMetadata.Subtopology, InternalTopologyBuilder.TopicsInfo> topicsInfoEntry : topicsInfos.entrySet()) {
 
             final HashSet<String> allSourceTopics = new HashSet<>(topicsInfoEntry.getValue().sourceTopics);
+            allSourceTopics.addAll(topicsInfoEntry.getValue().sourceTopicRegexes);
             topicsInfoEntry.getValue().repartitionSourceTopics.forEach(
                 (repartitionSourceTopic, repartitionTopicInfo) -> {
                     allSourceTopics.add(repartitionSourceTopic);
@@ -794,6 +796,7 @@ public class StreamThread extends Thread implements ProcessingThread {
                 String.valueOf(topicsInfoEntry.getKey().nodeGroupId),
                 new StreamsRebalanceData.Subtopology(
                     sourceTopics,
+                    topicsInfoEntry.getValue().sourceTopicRegexes,
                     repartitionSinkTopics,
                     repartitionSourceTopics,
                     stateChangelogTopics,
@@ -1203,11 +1206,7 @@ public class StreamThread extends Thread implements ProcessingThread {
     }
 
     private void subscribeConsumer() {
-        if (topologyMetadata.usesPatternSubscription()) {
-            if (streamsRebalanceData.isPresent()) {
-                throw new IllegalArgumentException("Pattern subscription is not yet supported with the Streams rebalance " +
-                    "protocol");
-            }
+        if (topologyMetadata.usesPatternSubscription() && streamsRebalanceData.isEmpty()) {
             mainConsumer.setRebalanceListener(rebalanceListener);
             mainConsumer.subscribe(topologyMetadata.sourceTopicPattern());
         } else {

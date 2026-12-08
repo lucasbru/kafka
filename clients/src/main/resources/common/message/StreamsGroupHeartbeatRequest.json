@@ -22,7 +22,10 @@
   // which adds TopologyDescriptionRequired (KIP-1331). Required so the response v1 is negotiated.
   // Version 1 is also required for the broker to return the MISSING_CLIENT_TAGS status (code 6),
   // since version 0 clients do not understand it (KAFKA-20744).
-  "validVersions": "0-1",
+  // Version 2 adds ResolvedSourceTopicsHash, which lets the broker tell the member the topics that the
+  // regular expressions of the topology resolve to, and allows the broker to return the
+  // AMBIGUOUS_SOURCE_TOPICS status (code 7) (KAFKA-20171).
+  "validVersions": "0-2",
   "flexibleVersions": "0+",
   "headerVersions": {
     "0+": "2"
@@ -36,6 +39,8 @@
       "about": "The current member epoch; 0 to join the group; -1 to leave the group; -2 to indicate that the static member will rejoin." },
     { "name": "EndpointInformationEpoch", "type": "int32", "versions": "0+",
       "about": "The current endpoint epoch of this client, represents the latest endpoint epoch this client received"},
+    { "name": "ResolvedSourceTopicsHash", "type": "int64", "versions": "2+", "default": "0",
+      "about": "The hash of the resolved source topics that this member last received, or 0 if it has not received any." },
     { "name": "InstanceId", "type": "string", "versions": "0+", "nullableVersions": "0+", "default": "null",
       "about": "null if not provided or if it didn't change since the last heartbeat; the instance ID for static membership otherwise." },
     { "name": "RackId", "type": "string", "versions": "0+",  "nullableVersions": "0+", "default": "null",

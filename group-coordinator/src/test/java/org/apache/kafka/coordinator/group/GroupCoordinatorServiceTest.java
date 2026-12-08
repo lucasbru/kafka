@@ -588,37 +588,80 @@ public class GroupCoordinatorServiceTest {
             future.get(5, TimeUnit.SECONDS)
         );
     }
-    @Test
-    public void testStreamsGroupHeartbeatFailsForUnsupportedFeatures() throws Exception {
+    private StreamsGroupHeartbeatResult streamsGroupHeartbeatWithSubtopology(
+        StreamsGroupHeartbeatRequestData.Subtopology subtopology
+    ) throws Exception {
+        return streamsGroupHeartbeatWithSubtopology(subtopology, ApiKeys.STREAMS_GROUP_HEARTBEAT.latestVersion());
+    }
 
+    private StreamsGroupHeartbeatResult streamsGroupHeartbeatWithSubtopology(
+        StreamsGroupHeartbeatRequestData.Subtopology subtopology,
+        int requestVersion
+    ) throws Exception {
         GroupCoordinatorService service = new GroupCoordinatorServiceBuilder()
             .setConfig(createConfig())
             .setRuntime(mockRuntime())
             .build(true);
 
         AuthorizableRequestContext context = mock(AuthorizableRequestContext.class);
-        when(context.requestVersion()).thenReturn((int) ApiKeys.STREAMS_GROUP_HEARTBEAT.latestVersion());
+        when(context.requestVersion()).thenReturn(requestVersion);
 
-        assertEquals(
-            new StreamsGroupHeartbeatResult(
-                new StreamsGroupHeartbeatResponseData()
-                    .setErrorCode(Errors.INVALID_REQUEST.code())
-                    .setErrorMessage("Regular expressions for source topics are not supported yet."),
-                Map.of(),
-                -1,
-                -1,
-                -1
-            ),
-            service.streamsGroupHeartbeat(
-                context,
-                new StreamsGroupHeartbeatRequestData()
-                    .setTopology(new StreamsGroupHeartbeatRequestData.Topology()
-                        .setSubtopologies(List.of(new StreamsGroupHeartbeatRequestData.Subtopology()
-                            .setSourceTopicRegex(List.of("foo.*"))
-                        ))
-                    )
-            ).get(5, TimeUnit.SECONDS)
-        );
+        return service.streamsGroupHeartbeat(
+            context,
+            new StreamsGroupHeartbeatRequestData()
+                .setGroupId("foo")
+                .setMemberId(Uuid.randomUuid().toString())
+                .setMemberEpoch(0)
+                .setRebalanceTimeoutMs(1000)
+                .setActiveTasks(List.of())
+                .setStandbyTasks(List.of())
+                .setWarmupTasks(List.of())
+                .setTopology(new StreamsGroupHeartbeatRequestData.Topology()
+                    .setSubtopologies(List.of(subtopology)))
+        ).get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    public void testStreamsGroupHeartbeatRejectsInvalidSourceTopicRegex() throws Exception {
+        StreamsGroupHeartbeatResult result = streamsGroupHeartbeatWithSubtopology(
+            new StreamsGroupHeartbeatRequestData.Subtopology()
+                .setSubtopologyId("0")
+                .setSourceTopicRegex(List.of("foo[")));
+
+        assertEquals(Errors.INVALID_REGULAR_EXPRESSION.code(), result.data().errorCode());
+    }
+
+    @Test
+    public void testStreamsGroupHeartbeatRejectsSourceTopicRegexBeforeVersion2() throws Exception {
+        StreamsGroupHeartbeatResult result = streamsGroupHeartbeatWithSubtopology(
+            new StreamsGroupHeartbeatRequestData.Subtopology()
+                .setSubtopologyId("0")
+                .setSourceTopicRegex(List.of("foo.*")),
+            1);
+
+        assertEquals(Errors.STREAMS_INVALID_TOPOLOGY.code(), result.data().errorCode());
+    }
+
+    @Test
+    public void testStreamsGroupHeartbeatRejectsDuplicateSourceTopicRegex() throws Exception {
+        StreamsGroupHeartbeatResult result = streamsGroupHeartbeatWithSubtopology(
+            new StreamsGroupHeartbeatRequestData.Subtopology()
+                .setSubtopologyId("0")
+                .setSourceTopicRegex(List.of("foo.*", "foo.*")));
+
+        assertEquals(Errors.STREAMS_INVALID_TOPOLOGY.code(), result.data().errorCode());
+    }
+
+    @Test
+    public void testStreamsGroupHeartbeatRejectsCopartitionGroupWithUnknownRegexIndex() throws Exception {
+        StreamsGroupHeartbeatResult result = streamsGroupHeartbeatWithSubtopology(
+            new StreamsGroupHeartbeatRequestData.Subtopology()
+                .setSubtopologyId("0")
+                .setSourceTopicRegex(List.of("foo.*"))
+                .setCopartitionGroups(List.of(new StreamsGroupHeartbeatRequestData.CopartitionGroup()
+                    .setSourceTopicRegex(List.of((short) 1)))));
+
+        assertEquals(Errors.STREAMS_INVALID_TOPOLOGY.code(), result.data().errorCode());
     }
 
     @Test

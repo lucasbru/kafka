@@ -138,6 +138,8 @@ import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignment
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMemberValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataValue;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexKey;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue;
 import org.apache.kafka.coordinator.group.metrics.GroupCoordinatorMetricsShard;
@@ -202,6 +204,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
@@ -263,6 +266,7 @@ import static org.apache.kafka.coordinator.group.streams.StreamsCoordinatorRecor
 import static org.apache.kafka.coordinator.group.streams.StreamsCoordinatorRecordHelpers.newStreamsGroupMemberRecord;
 import static org.apache.kafka.coordinator.group.streams.StreamsCoordinatorRecordHelpers.newStreamsGroupMemberTombstoneRecord;
 import static org.apache.kafka.coordinator.group.streams.StreamsCoordinatorRecordHelpers.newStreamsGroupMetadataRecord;
+import static org.apache.kafka.coordinator.group.streams.StreamsCoordinatorRecordHelpers.newStreamsGroupResolvedRegexRecord;
 import static org.apache.kafka.coordinator.group.streams.StreamsCoordinatorRecordHelpers.newStreamsGroupTargetAssignmentMetadataRecord;
 import static org.apache.kafka.coordinator.group.streams.StreamsCoordinatorRecordHelpers.newStreamsGroupTargetAssignmentTombstoneRecord;
 import static org.apache.kafka.coordinator.group.streams.StreamsCoordinatorRecordHelpers.newStreamsGroupTopologyRecord;
@@ -1545,7 +1549,7 @@ public class GroupMetadataManager {
             modernGroup.subscribedTopicNames().keySet()
                 .forEach(topicName -> unsubscribeGroupFromTopic(groupId, topicName));
         } else if (group instanceof StreamsGroup streamsGroup) {
-            streamsGroup.topology().ifPresent(topology -> topology.requiredTopics()
+            streamsGroup.topology().ifPresent(topology -> streamsGroup.requiredTopics(topology)
                 .forEach(topicName -> unsubscribeGroupFromTopic(groupId, topicName)));
         }
         if (group instanceof ShareGroup) {
@@ -2179,10 +2183,12 @@ public class GroupMetadataManager {
      * @param clientTags          Used for rack-aware assignment algorithm, or null.
      * @param shutdownApplication Whether all Streams clients in the group should shut down.
      * @param memberEndpointEpoch The last endpoint information epoch seen by the group member.
+     * @param memberResolvedSourceTopicsHash The hash of the resolved source topics that the group member last received.
      * @param requestApiVersion   The api version of the StreamsGroupHeartbeat request.
      * @return A result containing the StreamsGroupHeartbeat response and a list of records to update the state machine.
      */
     private CoordinatorResult<StreamsGroupHeartbeatResult, CoordinatorRecord> streamsGroupHeartbeat(
+        AuthorizableRequestContext context,
         String groupId,
         String memberId,
         int memberEpoch,
@@ -2202,6 +2208,7 @@ public class GroupMetadataManager {
         List<KeyValue> clientTags,
         boolean shutdownApplication,
         int memberEndpointEpoch,
+        long memberResolvedSourceTopicsHash,
         int requestApiVersion
     ) throws ApiException {
         final long currentTimeMs = time.milliseconds();
@@ -2287,6 +2294,7 @@ public class GroupMetadataManager {
         // the change. The group epoch is bumped if the topology has changed.
         StreamsTopology updatedTopology = maybeUpdateTopology(groupId, memberId, topology, group, records);
         maybeSetTopologyStaleStatus(group, updatedMember, returnedStatus);
+        maybeRefreshStreamsRegularExpressions(context, group, updatedTopology, memberId, currentTimeMs);
 
         // 3. Determine any internal topics if needed.
         ConfiguredTopology updatedConfiguredTopology;
@@ -2310,7 +2318,8 @@ public class GroupMetadataManager {
             if (reconfigureTopology || group.configuredTopology().isEmpty()) {
                 log.info("[GroupId {}][MemberId {}] Configuring the topology {}", groupId, memberId, updatedTopology.topologyEpoch());
                 Optional<Boolean> wasReady = group.configuredTopology().map(ConfiguredTopology::isReady);
-                updatedConfiguredTopology = InternalTopicManager.configureTopics(log, groupId, memberId, metadataHash, updatedTopology, metadataImage, time);
+                updatedConfiguredTopology = InternalTopicManager.configureTopics(
+                    log, groupId, memberId, metadataHash, updatedTopology, metadataImage, time, group.resolvedRegularExpressions());
                 group.setConfiguredTopology(updatedConfiguredTopology);
                 // No endpoint information is reported while the topology is not ready, so members must refetch it
                 // when the topology becomes ready or stops being ready, even if no assignment changes.
@@ -2520,6 +2529,18 @@ public class GroupMetadataManager {
             response.setEndpointInformationEpoch(group.endpointInformationEpoch());
         }
 
+        if (requestApiVersion >= 2 && updatedConfiguredTopology.isReady() && updatedTopology.hasSourceTopicRegexes()) {
+            // Members map their tasks to topic partitions with the resolved source topics, so they get them whenever
+            // they differ from what they hold, together with the assignment that was computed for them.
+            List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolvedSourceTopics =
+                resolvedSourceTopics(updatedTopology, updatedConfiguredTopology, metadataImage);
+            long resolvedSourceTopicsHash = resolvedSourceTopicsHash(resolvedSourceTopics);
+            response.setResolvedSourceTopicsHash(resolvedSourceTopicsHash);
+            if (resolvedSourceTopicsHash != memberResolvedSourceTopicsHash) {
+                response.setResolvedSourceTopics(resolvedSourceTopics);
+            }
+        }
+
         Map<String, CreatableTopic> internalTopicsToBeCreated = Map.of();
         if (updatedConfiguredTopology.topicConfigurationException().isPresent()) {
             TopicConfigurationException exception = updatedConfiguredTopology.topicConfigurationException().get();
@@ -2569,6 +2590,176 @@ public class GroupMetadataManager {
             group.storedDescriptionTopologyEpoch(),
             group.failedDescriptionTopologyEpoch()
         ));
+    }
+
+    /**
+     * The source topics of the subtopologies that use regular expressions, with the number of partitions of the topics.
+     */
+    private static List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolvedSourceTopics(
+        StreamsTopology topology,
+        ConfiguredTopology configuredTopology,
+        CoordinatorMetadataImage metadataImage
+    ) {
+        List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> result = new ArrayList<>();
+        SortedMap<String, ConfiguredSubtopology> subtopologies = configuredTopology.subtopologies().orElse(new TreeMap<>());
+        subtopologies.forEach((subtopologyId, subtopology) -> {
+            if (subtopology.sourceTopicRegexes().isEmpty()) {
+                return;
+            }
+            List<StreamsGroupHeartbeatResponseData.TopicPartitionCount> topics = new ArrayList<>();
+            subtopology.sourceTopics().stream().sorted().forEach(topic ->
+                metadataImage.topicMetadata(topic).ifPresent(topicMetadata ->
+                    topics.add(new StreamsGroupHeartbeatResponseData.TopicPartitionCount()
+                        .setTopic(topic)
+                        .setNumPartitions(topicMetadata.partitionCount()))
+                ));
+            result.add(new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
+                .setSubtopologyId(subtopologyId)
+                .setTopics(topics));
+        });
+        return result;
+    }
+
+    /**
+     * A hash over the topics, partition counts and subtopologies. It is never 0, which means that the member holds no resolution.
+     */
+    static long resolvedSourceTopicsHash(List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolvedSourceTopics) {
+        long hash = 1125899906842597L;
+        for (StreamsGroupHeartbeatResponseData.SubtopologySourceTopics subtopology : resolvedSourceTopics) {
+            hash = 31 * hash + subtopology.subtopologyId().hashCode();
+            for (StreamsGroupHeartbeatResponseData.TopicPartitionCount topic : subtopology.topics()) {
+                hash = 31 * hash + topic.topic().hashCode();
+                hash = 31 * hash + topic.numPartitions();
+            }
+        }
+        return hash == 0 ? 1 : hash;
+    }
+
+    /**
+     * Schedules the resolution of the regular expressions of the topology if one is due. A resolution is due if a regular expression is
+     * not resolved yet, if topics were created since the last resolution or if the last resolution is older than the refresh interval.
+     * It is never run more often than every {@link #REGEX_BATCH_REFRESH_MIN_INTERVAL_MS}, and only one runs at a time.
+     * <p>
+     * The resolution runs on the executor and only returns topics that the principal of the member that triggers it is authorized to
+     * describe, as it does for consumer groups.
+     */
+    private void maybeRefreshStreamsRegularExpressions(
+        AuthorizableRequestContext context,
+        StreamsGroup group,
+        StreamsTopology topology,
+        String memberId,
+        long currentTimeMs
+    ) {
+        Set<String> regexes = topology.sourceTopicRegexes();
+        if (regexes.isEmpty()) {
+            return;
+        }
+
+        String key = streamsRegexRefreshKey(group.groupId());
+        if (executor.isScheduled(key)) {
+            return;
+        }
+
+        long lastRefreshTimeMs = group.lastResolvedRegularExpressionRefreshTimeMs();
+        if (currentTimeMs <= lastRefreshTimeMs + REGEX_BATCH_REFRESH_MIN_INTERVAL_MS) {
+            return;
+        }
+
+        boolean requireRefresh = !group.resolvedRegularExpressions().keySet().containsAll(regexes);
+        requireRefresh |= group.lastResolvedRegularExpressionVersion() < lastMetadataImageWithNewTopics;
+        requireRefresh |= currentTimeMs > lastRefreshTimeMs + config.streamsGroupRegexRefreshIntervalMs();
+
+        if (requireRefresh) {
+            String groupId = group.groupId();
+            Set<String> regexesToResolve = Set.copyOf(regexes);
+            executor.schedule(
+                key,
+                () -> topicRegexResolver.resolveRegularExpressions(context, groupId, log, metadataImage, regexesToResolve),
+                (result, exception) -> handleStreamsRegularExpressionsResult(groupId, memberId, result, exception)
+            );
+        }
+    }
+
+    /**
+     * Handles the result of the asynchronous task that resolves the regular expressions of the topology of a streams group. The
+     * resolutions are persisted. If the topics that the topology reads changed, the topology is configured again and the group epoch is
+     * bumped, so that the tasks are assigned again.
+     */
+    private CoordinatorResult<Void, CoordinatorRecord> handleStreamsRegularExpressionsResult(
+        String groupId,
+        String memberId,
+        Map<String, ResolvedRegularExpression> resolvedRegularExpressions,
+        Throwable exception
+    ) {
+        if (exception != null) {
+            log.error("[GroupId {}] Couldn't resolve the regular expressions of the streams group due to: {}",
+                groupId, exception.getMessage(), exception);
+            return new CoordinatorResult<>(List.of());
+        }
+
+        List<CoordinatorRecord> records = new ArrayList<>();
+        StreamsGroup group;
+        try {
+            group = streamsGroup(groupId);
+        } catch (GroupIdNotFoundException ex) {
+            log.debug("[GroupId {}] Received the result of a regular expression resolution but the streams group no longer exists.", groupId);
+            return new CoordinatorResult<>(records);
+        }
+        Optional<StreamsTopology> maybeTopology = group.topology();
+        if (maybeTopology.isEmpty()) {
+            return new CoordinatorResult<>(records);
+        }
+        StreamsTopology topology = maybeTopology.get();
+
+        Map<String, ResolvedRegularExpression> newResolutions = new HashMap<>(group.resolvedRegularExpressions());
+        Set<String> topologyRegexes = topology.sourceTopicRegexes();
+        resolvedRegularExpressions.forEach((regex, resolved) -> {
+            if (topologyRegexes.contains(regex)) {
+                newResolutions.put(regex, resolved);
+                records.add(newStreamsGroupResolvedRegexRecord(groupId, regex, resolved));
+            }
+        });
+
+        long metadataHash = group.computeMetadataHash(
+            metadataImage,
+            topicHashCache,
+            topology,
+            regex -> newResolutions.containsKey(regex) ? newResolutions.get(regex).topics() : Set.of()
+        );
+
+        boolean wasReady = group.configuredTopology().map(ConfiguredTopology::isReady).orElse(false);
+        ConfiguredTopology configuredTopology = InternalTopicManager.configureTopics(
+            log, groupId, memberId, metadataHash, topology, metadataImage, time, newResolutions);
+        int validatedTopologyEpoch = configuredTopology.isReady() ? topology.topologyEpoch() : -1;
+
+        if (metadataHash != group.metadataHash() || validatedTopologyEpoch != group.validatedTopologyEpoch()) {
+            log.info("[GroupId {}] Computed new metadata hash {} after resolving the regular expressions.", groupId, metadataHash);
+            group.setConfiguredTopology(configuredTopology);
+            if (wasReady != configuredTopology.isReady()) {
+                group.setEndpointInformationEpoch(group.endpointInformationEpoch() + 1);
+            }
+            int groupEpoch = group.groupEpoch() + 1;
+            records.add(newStreamsGroupMetadataRecord(
+                groupId,
+                groupEpoch,
+                metadataHash,
+                validatedTopologyEpoch,
+                streamsGroupAssignmentConfigs(groupId),
+                group.storedDescriptionTopologyEpoch(),
+                group.failedDescriptionTopologyEpoch()
+            ));
+            maybeCancelStaleTargetAssignmentUpdate(groupId, groupEpoch);
+            log.info("[GroupId {}] Bumped streams group epoch to {} with metadata hash {} and validated topology epoch {}.",
+                groupId, groupEpoch, metadataHash, validatedTopologyEpoch);
+            metrics.record(STREAMS_GROUP_REBALANCES_SENSOR_NAME);
+            group.setMetadataRefreshDeadline(time.milliseconds() + METADATA_REFRESH_INTERVAL_MS, groupEpoch);
+        }
+
+        return new CoordinatorResult<>(records);
+    }
+
+    static String streamsRegexRefreshKey(String groupId) {
+        return groupId + "-streams-regex";
     }
 
     /**
@@ -3079,6 +3270,51 @@ public class GroupMetadataManager {
         // If the joining member doesn't trigger a valid downgrade, the group is still a
         // consumer group. We still rely on replaying records to update the soft states.
         return new CoordinatorResult<>(records, null, appendFuture, !downgrade);
+    }
+
+    /**
+     * Replays StreamsGroupResolvedRegexKey/Value to update the hard state of the streams group: the topics that a regular
+     * expression of the topology resolved to.
+     *
+     * @param key   A StreamsGroupResolvedRegexKey key.
+     * @param value A StreamsGroupResolvedRegexValue record.
+     */
+    public void replay(
+        StreamsGroupResolvedRegexKey key,
+        StreamsGroupResolvedRegexValue value
+    ) {
+        String groupId = key.groupId();
+        String regex = key.regularExpression();
+
+        // A group of another type with this id was deleted before this record was written,
+        // and compaction may have removed its tombstones.
+        maybeRemovePreviousGroup(groupId, STREAMS);
+
+        StreamsGroup streamsGroup;
+        try {
+            streamsGroup = getOrMaybeCreatePersistedStreamsGroup(groupId, value != null);
+        } catch (GroupIdNotFoundException ex) {
+            // If the group does not exist and a tombstone is replayed, we can ignore it.
+            return;
+        }
+
+        Set<String> oldSubscribedTopicNames = streamsGroup.topology()
+            .map(streamsGroup::requiredTopics)
+            .orElse(Set.of());
+
+        if (value != null) {
+            streamsGroup.updateResolvedRegularExpression(
+                regex,
+                new ResolvedRegularExpression(new HashSet<>(value.topics()), value.version(), value.timestamp())
+            );
+        } else {
+            streamsGroup.updateResolvedRegularExpression(regex, null);
+        }
+
+        Set<String> newSubscribedTopicNames = streamsGroup.topology()
+            .map(streamsGroup::requiredTopics)
+            .orElse(Set.of());
+        updateGroupsByTopics(groupId, oldSubscribedTopicNames, newSubscribedTopicNames);
     }
 
     /**
@@ -6380,6 +6616,7 @@ public class GroupMetadataManager {
             );
         } else {
             return streamsGroupHeartbeat(
+                context,
                 request.groupId(),
                 request.memberId(),
                 request.memberEpoch(),
@@ -6399,6 +6636,7 @@ public class GroupMetadataManager {
                 request.clientTags(),
                 request.shutdownApplication(),
                 request.endpointInformationEpoch(),
+                request.resolvedSourceTopicsHash(),
                 context.requestVersion()
             );
         }
@@ -6431,14 +6669,14 @@ public class GroupMetadataManager {
 
         Set<String> oldSubscribedTopicNames;
         if (streamsGroup.topology().isPresent()) {
-            oldSubscribedTopicNames = streamsGroup.topology().get().requiredTopics();
+            oldSubscribedTopicNames = streamsGroup.requiredTopics(streamsGroup.topology().get());
         } else {
             oldSubscribedTopicNames = Set.of();
         }
         if (value != null) {
             StreamsTopology topology = StreamsTopology.fromRecord(value);
             streamsGroup.setTopology(topology);
-            Set<String> newSubscribedTopicNames = topology.requiredTopics();
+            Set<String> newSubscribedTopicNames = streamsGroup.requiredTopics(topology);
             updateGroupsByTopics(groupId, oldSubscribedTopicNames, newSubscribedTopicNames);
         } else {
             updateGroupsByTopics(groupId, oldSubscribedTopicNames, Set.of());

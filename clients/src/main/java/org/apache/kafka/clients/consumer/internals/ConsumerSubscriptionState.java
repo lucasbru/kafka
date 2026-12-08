@@ -96,6 +96,9 @@ public class ConsumerSubscriptionState implements AbstractSubscriptionState {
     /* the list of topics the user has requested */
     private Set<String> subscription;
 
+    /* the topics passed to the last call of subscribe(Set), which the subscription is reset to when unsubscribing */
+    private Set<String> requestedSubscription = Collections.emptySet();
+
     /**
      * Topic IDs received in an assignment from the coordinator when using the Consumer rebalance protocol.
      * This will be used to include assigned topic IDs in metadata requests when the consumer
@@ -193,6 +196,24 @@ public class ConsumerSubscriptionState implements AbstractSubscriptionState {
 
     public synchronized boolean subscribe(Set<String> topics) {
         setSubscriptionType(SubscriptionType.AUTO_TOPICS);
+        requestedSubscription = topics;
+        return changeSubscription(topics);
+    }
+
+    /**
+     * Makes the topics of the assigned partitions part of the subscription, in addition to the topics that were
+     * requested with {@link #subscribe(Set)}. The Streams rebalance protocol assigns topics that are not named in the
+     * subscription, because they are matched by a regular expression that the group coordinator resolves. Partitions
+     * of topics outside the subscription are neither fetched nor have their metadata maintained.
+     *
+     * @return true if the subscription changed; false if it did not, or if topics are not subscribed by name
+     */
+    public synchronized boolean subscribeToAssignedTopics(Collection<TopicPartition> assignedPartitions) {
+        if (subscriptionType != SubscriptionType.AUTO_TOPICS)
+            return false;
+        Set<String> topics = new TreeSet<>(requestedSubscription);
+        for (TopicPartition partition : assignedPartitions)
+            topics.add(partition.topic());
         return changeSubscription(topics);
     }
 
@@ -361,6 +382,7 @@ public class ConsumerSubscriptionState implements AbstractSubscriptionState {
     @Override
     public synchronized void unsubscribe() {
         this.subscription = Collections.emptySet();
+        this.requestedSubscription = Collections.emptySet();
         this.groupSubscription = Collections.emptySet();
         this.assignment.clear();
         this.assignedTopicIds = Collections.emptySet();

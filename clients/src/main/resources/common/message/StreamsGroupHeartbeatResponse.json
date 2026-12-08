@@ -19,7 +19,9 @@
   "name": "StreamsGroupHeartbeatResponse",
   // Version 1 adds TopologyDescriptionRequired (KIP-1331), and allows the broker to return the
   // MISSING_CLIENT_TAGS status (code 6), which version 0 clients do not understand (KAFKA-20744).
-  "validVersions": "0-1",
+  // Version 2 adds ResolvedSourceTopicsHash and ResolvedSourceTopics, and allows the broker to return
+  // the AMBIGUOUS_SOURCE_TOPICS status (code 7) (KAFKA-20171).
+  "validVersions": "0-2",
   "flexibleVersions": "0+",
   "headerVersions": {
     "0+": "1"
@@ -41,6 +43,7 @@
   // - STREAMS_INVALID_TOPOLOGY (version 0+)
   // - STREAMS_INVALID_TOPOLOGY_EPOCH (version 0+)
   // - STREAMS_TOPOLOGY_FENCED (version 0+)
+  // - INVALID_REGULAR_EXPRESSION (version 2+)
   "fields": [
     { "name": "ThrottleTimeMs", "type": "int32", "versions": "0+",
       "about": "The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota." },
@@ -72,6 +75,11 @@
     { "name": "WarmupTasks", "type": "[]TaskIds", "versions": "0+", "nullableVersions": "0+", "default": "null",
       "about": "Assigned warm-up tasks for this client. Null if unchanged since last heartbeat." },
 
+    { "name": "ResolvedSourceTopicsHash", "type": "int64", "versions": "2+", "default": "0",
+      "about": "The hash of the resolved source topics, or 0 if no subtopology uses regular expressions. The member sends it back in its next heartbeat; the broker sends ResolvedSourceTopics again if the hash it holds differs." },
+    { "name": "ResolvedSourceTopics", "type": "[]SubtopologySourceTopics", "versions": "2+", "nullableVersions": "2+", "default": "null",
+      "about": "For each subtopology that uses regular expressions, its source topics with their partition counts, after the regular expressions are resolved. Null if unchanged since the last heartbeat." },
+
     { "name": "TopologyDescriptionRequired", "type": "bool", "versions": "1+", "default": "false",
       "about": "True if the broker does not have an up-to-date topology description for this group. The client should send the topology description via StreamsGroupTopologyDescriptionUpdate." },
 
@@ -91,6 +99,18 @@
     }
   ],
   "commonStructs": [
+    { "name": "SubtopologySourceTopics", "versions": "2+", "fields": [
+      { "name": "SubtopologyId", "type": "string", "versions": "2+",
+        "about": "The subtopology identifier." },
+      { "name": "Topics", "type": "[]TopicPartitionCount", "versions": "2+",
+        "about": "All source topics of the subtopology, both the ones named in the topology and the ones that its regular expressions resolve to." }
+    ]},
+    { "name": "TopicPartitionCount", "versions": "2+", "fields": [
+      { "name": "Topic", "type": "string", "versions": "2+", "entityType": "topicName",
+        "about": "The topic name." },
+      { "name": "NumPartitions", "type": "int32", "versions": "2+",
+        "about": "The number of partitions of the topic." }
+    ]},
     { "name": "Status", "versions": "0+", "fields": [
       // Possible status codes
       //  0 - STALE_TOPOLOGY                 - The topology epoch supplied is lower than the topology epoch for this streams group.
@@ -107,6 +127,9 @@
       //  4 - SHUTDOWN_APPLICATION           - A client requested the shutdown of the whole application.
       //  5 - ASSIGNMENT_DELAYED             - No assignment was provided because assignment computation was delayed.
       //  6 - MISSING_CLIENT_TAGS            - One or more required client tags for rack-aware standby task assignment are missing.
+      //  7 - AMBIGUOUS_SOURCE_TOPICS        - One or more topics are source topics of more than one subtopology, because they are named by
+      //                                       one subtopology and matched by a regular expression of another, or matched by regular expressions
+      //                                       of several subtopologies. The topics are indicated in the StatusDetail. Only returned for version 2+.
       { "name": "StatusCode", "type": "int8", "versions": "0+",
         "about": "A code to indicate that a particular status is active for the group membership" },
       { "name": "StatusDetail", "type": "string", "versions": "0+",

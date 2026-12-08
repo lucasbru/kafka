@@ -4481,8 +4481,8 @@ public class StreamThreadTest {
 
         final StreamsConfig config = new StreamsConfig(props);
         final InternalTopologyBuilder topologyBuilder = mock(InternalTopologyBuilder.class);
-        when(topologyBuilder.subtopologyToTopicsInfo()).thenReturn(Map.of());
-        when(topologyBuilder.copartitionGroups()).thenReturn(Set.of(Set.of("source1")));
+        when(topologyBuilder.subtopologyToTopicsInfo(true)).thenReturn(Map.of());
+        when(topologyBuilder.copartitionGroups(true)).thenReturn(Set.of(Set.of("source1")));
 
         final StreamsMetricsImpl streamsMetrics = new StreamsMetricsImpl(
             metrics,
@@ -4535,7 +4535,7 @@ public class StreamThreadTest {
 
         final StreamsConfig config = new StreamsConfig(props);
         final InternalTopologyBuilder topologyBuilder = mock(InternalTopologyBuilder.class);
-        when(topologyBuilder.subtopologyToTopicsInfo()).thenReturn(Map.of(
+        when(topologyBuilder.subtopologyToTopicsInfo(true)).thenReturn(Map.of(
             new TopologyMetadata.Subtopology(1, "subTopology1"),
             new InternalTopologyBuilder.TopicsInfo(
                 Set.of("repartitionSource1"),
@@ -4550,7 +4550,7 @@ public class StreamThreadTest {
                 )
             )
         ));
-        when(topologyBuilder.copartitionGroups()).thenReturn(Set.of(Set.of("source1")));
+        when(topologyBuilder.copartitionGroups(true)).thenReturn(Set.of(Set.of("source1")));
         final InternalTopologyBuilder.TopologyDescription mockDescription = mock(InternalTopologyBuilder.TopologyDescription.class);
         when(mockDescription.subtopologies()).thenReturn(Collections.emptySet());
         when(mockDescription.globalStores()).thenReturn(Collections.emptySet());

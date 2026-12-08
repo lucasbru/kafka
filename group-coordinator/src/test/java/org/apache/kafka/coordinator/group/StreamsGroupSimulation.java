@@ -51,7 +51,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
@@ -59,6 +58,8 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * A deterministic simulation of a Kafka Streams application in a streams group (KIP-1071). The instances of the
@@ -188,11 +189,13 @@ public class StreamsGroupSimulation {
             maxAssignorDelayMs = rng.nextBoolean() ? 50 : 3000;
             assignmentIntervalMs = List.of(0, 100, 1000, 3000).get(rng.nextInt(4));
             initialRebalanceDelayMs = List.of(0, 500, 3000).get(rng.nextInt(3));
-            topologyShape = SimTopology.SHAPES.get(rng.nextInt(SimTopology.SHAPES.size()));
+            List<String> shapes = Optional.ofNullable(System.getProperty("streams.sim.shapes")).filter(v -> !v.isEmpty())
+                .map(v -> List.of(v.split(","))).orElse(SimTopology.SHAPES);
+            topologyShape = shapes.get(rng.nextInt(shapes.size()));
             internalTopicsCreated = rng.nextBoolean();
             if (!this.profile.equals("quiet")) {
                 missingSourceTopic = rng.nextInt(5) == 0;
-                copartitionMismatch = topologyShape.equals("join") && rng.nextInt(3) == 0;
+                copartitionMismatch = (topologyShape.equals("join") || topologyShape.equals("regexjoin")) && rng.nextInt(3) == 0;
             }
             if (this.profile.equals("topics") || this.profile.equals("chaos")) {
                 topicChangePerSecond = rng.nextDouble() * 0.05;
@@ -416,20 +419,42 @@ public class StreamsGroupSimulation {
 
         this.topology = SimTopology.of(params.topologyShape, params.numPartitions, rng);
         Map<String, Integer> sourcePartitions = new HashMap<>(topology.sourceTopics);
+        // The topics that the regular expressions of the topology match exist initially with a probability, but at
+        // least one of them, unless the source topics are missing initially. Topics that do not match exist as well.
+        Set<String> initialCandidates = new TreeSet<>();
+        if (topology.hasRegexes()) {
+            List<String> matching = new ArrayList<>();
+            for (String candidate : topology.candidateTopics.keySet()) {
+                if (topology.isCandidateForRegex(candidate)) matching.add(candidate);
+                else initialCandidates.add(candidate);
+            }
+            if (!params.missingSourceTopic) {
+                matching.forEach(topic -> {
+                    if (rng.nextInt(5) < 3) initialCandidates.add(topic);
+                });
+                if (matching.stream().noneMatch(initialCandidates::contains)) initialCandidates.add(matching.get(rng.nextInt(matching.size())));
+            }
+        }
+        initialCandidates.forEach(topic -> sourcePartitions.put(topic, topology.candidateTopics.get(topic)));
         if (params.copartitionMismatch) {
-            for (List<String> group : topology.copartitionGroups()) {
+            for (List<String> group : topology.copartitionGroups(SimTopology.Topics.of(sourcePartitions))) {
+                if (group.isEmpty()) continue;
                 String topic = group.get(rng.nextInt(group.size()));
                 sourcePartitions.put(topic, sourcePartitions.get(topic) + 1 + rng.nextInt(3));
             }
         }
         List<String> sources = new ArrayList<>(topology.sourceTopics.keySet());
-        this.initiallyMissingTopic = params.missingSourceTopic ? Optional.of(sources.get(rng.nextInt(sources.size()))) : Optional.empty();
-        for (String topic : sources) {
+        this.initiallyMissingTopic = params.missingSourceTopic && !sources.isEmpty() ?
+            Optional.of(sources.get(rng.nextInt(sources.size()))) : Optional.empty();
+        for (String topic : sourcePartitions.keySet().stream().sorted().toList()) {
             if (initiallyMissingTopic.equals(Optional.of(topic))) continue;
             metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), sourcePartitions.get(topic));
         }
         if (params.internalTopicsCreated) {
-            topology.internalTopicPartitions(topic -> OptionalInt.of(sourcePartitions.get(topic))).orElseThrow().forEach((topic, partitions) ->
+            // The internal topics have the partition counts that the topology needs when all candidate topics exist.
+            Map<String, Integer> all = new HashMap<>(sourcePartitions);
+            topology.candidateTopics.forEach(all::putIfAbsent);
+            topology.internalTopicPartitions(SimTopology.Topics.of(all)).orElseThrow().forEach((topic, partitions) ->
                 metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), partitions));
         }
 
@@ -715,7 +740,9 @@ public class StreamsGroupSimulation {
             this.index = index;
             this.processId = processId;
             this.isStatic = isStatic;
-            short version = (short) (rng.nextDouble() < params.version0Probability ? 0 : 1);
+            // Clients that read topics by regular expression use version 2, as the older versions cannot receive the
+            // resolved topics and clients that do not know of regular expressions cannot join such a group.
+            short version = topology.hasRegexes() ? (short) 2 : (short) (rng.nextDouble() < params.version0Probability ? 0 : 1 + rng.nextInt(2));
             String rackId = params.rackIds ? "rack" + rng.nextInt(3) : null;
             Map<String, String> clientTags = new TreeMap<>();
             for (String key : params.rackAwareTags) {
@@ -883,9 +910,10 @@ public class StreamsGroupSimulation {
      * deleted and recreated, or an internal topic is deleted. The operator repairs the topics after a while.
      */
     private void changeTopics() {
-        List<String> sources = topology.sourceTopics.keySet().stream().filter(metadata::exists).toList();
+        List<String> sources = Stream.concat(topology.sourceTopics.keySet().stream(), topology.candidateTopics.keySet().stream())
+            .filter(metadata::exists).toList();
         List<String> internal = topology.internalTopics().stream().filter(metadata::exists).toList();
-        int kind = rng.nextInt(3);
+        int kind = rng.nextInt(topology.hasRegexes() ? 5 : 3);
         if (kind == 0 && !sources.isEmpty()) {
             String topic = sources.get(rng.nextInt(sources.size()));
             int partitions = metadata.partitions(topic).getAsInt() + 1 + rng.nextInt(3);
@@ -903,6 +931,19 @@ public class StreamsGroupSimulation {
         } else if (kind == 2 && !internal.isEmpty()) {
             String topic = internal.get(rng.nextInt(internal.size()));
             updateMetadata(metadata.delete(topic), "deleted " + topic);
+        } else if (kind == 3) {
+            // A topic that the application did not know of is created, which may match a regular expression.
+            List<String> missing = topology.candidateTopics.keySet().stream().filter(t -> !metadata.exists(t)).toList();
+            if (missing.isEmpty()) return;
+            String topic = missing.get(rng.nextInt(missing.size()));
+            updateMetadata(metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), topology.candidateTopics.get(topic)),
+                "created " + topic);
+        } else if (kind == 4) {
+            // A topic is deleted for good, until the operator repairs the topics.
+            List<String> existing = topology.candidateTopics.keySet().stream().filter(metadata::exists).toList();
+            if (existing.isEmpty()) return;
+            String topic = existing.get(rng.nextInt(existing.size()));
+            updateMetadata(metadata.delete(topic), "deleted " + topic);
         } else {
             return;
         }
@@ -910,10 +951,10 @@ public class StreamsGroupSimulation {
     }
 
     /**
-     * The operator repairs the topics: it creates the missing source topics with their initial partition counts,
-     * adds partitions to co-partitioned source topics up to the largest partition count of their group, and deletes
-     * the internal topics that do not have the partition count that the topology needs, so that the coordinator asks
-     * for them again.
+     * The operator repairs the topics: it creates the missing source topics with their initial partition counts and,
+     * if a regular expression of the topology matches no topic, a topic that it matches, adds partitions to
+     * co-partitioned source topics up to the largest partition count of their group, and deletes the internal topics
+     * that do not have the partition count that the topology needs, so that the coordinator asks for them again.
      */
     void repairTopics() {
         topology.sourceTopics.forEach((topic, partitions) -> {
@@ -921,15 +962,24 @@ public class StreamsGroupSimulation {
                 updateMetadata(metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), partitions), "created " + topic);
             }
         });
-        for (List<String> group : topology.copartitionGroups()) {
-            int max = group.stream().mapToInt(t -> metadata.partitions(t).getAsInt()).max().orElseThrow();
+        topology.subtopologies.forEach(s -> s.sourceTopicRegexes().forEach(regex -> {
+            boolean matched = topology.candidateTopics.keySet().stream()
+                .anyMatch(t -> metadata.exists(t) && Pattern.matches(regex, t));
+            if (!matched) {
+                String topic = topology.candidateTopics.keySet().stream().filter(t -> Pattern.matches(regex, t)).findFirst().orElseThrow();
+                updateMetadata(metadata.create(topic, new Uuid(rng.nextLong(), rng.nextLong()), topology.candidateTopics.get(topic)),
+                    "created " + topic);
+            }
+        }));
+        for (List<String> group : topology.copartitionGroups(metadata)) {
+            int max = group.stream().mapToInt(t -> metadata.partitions(t).getAsInt()).max().orElse(0);
             for (String topic : group) {
                 if (metadata.partitions(topic).getAsInt() < max) {
                     updateMetadata(metadata.addPartitions(topic, max), "added partitions to " + topic);
                 }
             }
         }
-        topology.internalTopicPartitions(metadata::partitions).orElseThrow().forEach((topic, partitions) -> {
+        topology.internalTopicPartitions(metadata).orElseThrow().forEach((topic, partitions) -> {
             if (metadata.exists(topic) && metadata.partitions(topic).getAsInt() != partitions) {
                 updateMetadata(metadata.delete(topic), "deleted " + topic);
             }
@@ -1681,7 +1731,7 @@ public class StreamsGroupSimulation {
         }
         Set<String> expectedMembers = new TreeSet<>();
         running.forEach(m -> expectedMembers.add(m.memberId()));
-        Optional<Map<Integer, Integer>> numTasks = topology.numTasks(metadata::partitions);
+        Optional<Map<Integer, Integer>> numTasks = topology.numTasks(metadata);
         if (numTasks.isEmpty()) {
             violation("convergence", "the topology is not ready with the topics " + metadata);
             return;
@@ -1708,7 +1758,7 @@ public class StreamsGroupSimulation {
 
     void checkStreamsGroupConvergence(StreamsGroup streamsGroup, List<SimStreamsMember> running, Set<String> expectedMembers) {
         Optional<Map<Integer, Integer>> configured = configuredTasks(streamsGroup);
-        Optional<Map<Integer, Integer>> needed = topology.numTasks(metadata::partitions);
+        Optional<Map<Integer, Integer>> needed = topology.numTasks(metadata);
         if (!configured.equals(needed)) {
             violation("convergence", "the configured topology has tasks " + configured + " but the topics " + metadata +
                 " need " + needed);
@@ -1737,7 +1787,39 @@ public class StreamsGroupSimulation {
                     streamsGroup.targetAssignment().get(m.memberId()) + " group epoch " + streamsGroup.groupEpoch());
             }
         }
-        if (violations.size() == violationsBefore) checkStandbyPlacement(streamsGroup);
+        if (violations.size() == violationsBefore) {
+            checkStandbyPlacement(streamsGroup);
+            if (topology.hasRegexes()) checkResolution(streamsGroup, running);
+        }
+    }
+
+    /**
+     * After convergence, the group has resolved the regular expressions of the topology to the topics that exist, and
+     * every member knows the source topics and their partition counts.
+     */
+    private void checkResolution(StreamsGroup group, List<SimStreamsMember> running) {
+        count("resolution-checked");
+        Map<Integer, Map<String, Integer>> expected = new TreeMap<>();
+        Set<String> expectedMatches = new TreeSet<>();
+        for (SimTopology.Subtopology s : topology.subtopologies) {
+            if (s.sourceTopicRegexes().isEmpty()) continue;
+            Map<String, Integer> partitions = new TreeMap<>();
+            topology.sources(s, metadata).forEach(topic -> partitions.put(topic, metadata.partitions(topic).getAsInt()));
+            expected.put(s.id(), partitions);
+        }
+        topology.resolvedRegexTopics(metadata).values().forEach(expectedMatches::addAll);
+        Set<String> resolved = new TreeSet<>();
+        group.resolvedRegularExpressions().values().forEach(r -> r.topics().stream().filter(metadata::exists).forEach(resolved::add));
+        if (!resolved.containsAll(expectedMatches)) {
+            violation("resolution-stale", "the group resolved the regular expressions to " + resolved + " but the topics " + metadata +
+                " match " + expectedMatches);
+        }
+        for (SimStreamsMember member : running) {
+            if (member instanceof SimNativeStreamsMember nativeMember && !nativeMember.resolvedSourceTopics.equals(expected)) {
+                violation("resolution-mismatch", member + " knows the source topics " + nativeMember.resolvedSourceTopics +
+                    " but the topics " + metadata + " give " + expected);
+            }
+        }
     }
 
     /**

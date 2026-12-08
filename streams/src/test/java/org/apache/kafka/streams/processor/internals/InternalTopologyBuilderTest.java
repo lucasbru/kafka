@@ -623,6 +623,32 @@ public class InternalTopologyBuilderTest {
     }
 
     @Test
+    public void shouldExposePatternSourcesAndTheirCopartitionGroupsForTheStreamsProtocol() {
+        builder.addSource(null, "source-1", null, null, null, "topic-1");
+        builder.addSource(null, "source-2", null, null, null, Pattern.compile("pattern-.*"));
+        builder.addSource(null, "source-3", null, null, null, Pattern.compile("only-.*"));
+        builder.addProcessor("processor-1", new MockApiProcessorSupplier<>(), "source-1", "source-2");
+        builder.addProcessor("processor-3", new MockApiProcessorSupplier<>(), "source-3");
+        builder.copartitionSources(asList("source-1", "source-2"));
+
+        // the topics matched by the patterns are not known to the builder, so the pattern-only subtopology is
+        // only visible when asked for
+        assertEquals(1, builder.subtopologyToTopicsInfo().size());
+        final Map<Subtopology, InternalTopologyBuilder.TopicsInfo> topicGroups = builder.subtopologyToTopicsInfo(true);
+        assertEquals(2, topicGroups.size());
+        final InternalTopologyBuilder.TopicsInfo mixed = topicGroups.get(SUBTOPOLOGY_0);
+        assertEquals(Set.of("topic-1"), mixed.sourceTopics);
+        assertEquals(Set.of("pattern-.*"), mixed.sourceTopicRegexes);
+        final InternalTopologyBuilder.TopicsInfo patternOnly = topicGroups.get(SUBTOPOLOGY_1);
+        assertEquals(Set.of(), patternOnly.sourceTopics);
+        assertEquals(Set.of("only-.*"), patternOnly.sourceTopicRegexes);
+
+        assertEquals(Set.of(Set.of("topic-1")), new HashSet<>(builder.copartitionGroups()));
+        assertEquals(Set.of(Set.of("topic-1", "pattern-.*")), new HashSet<>(builder.copartitionGroups(true)));
+    }
+
+
+    @Test
     public void testTopicGroupsByStateStore() {
         builder.setApplicationId("X");
         builder.addSource(null, "source-1", null, null, null, "topic-1", "topic-1x");

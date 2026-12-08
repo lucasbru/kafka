@@ -115,6 +115,8 @@ import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignment
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMemberValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataValue;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexKey;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue;
 import org.apache.kafka.coordinator.group.metrics.GroupCoordinatorMetrics;
@@ -1489,6 +1491,13 @@ public class GroupCoordinatorShard implements CoordinatorShard<CoordinatorRecord
                 groupMetadataManager.replay(
                     (StreamsGroupTopologyKey) key,
                     (StreamsGroupTopologyValue) Utils.messageOrNull(value)
+                );
+                break;
+
+            case STREAMS_GROUP_RESOLVED_REGEX:
+                groupMetadataManager.replay(
+                    (StreamsGroupResolvedRegexKey) key,
+                    (StreamsGroupResolvedRegexValue) Utils.messageOrNull(value)
                 );
                 break;
 

@@ -1447,4 +1447,30 @@ public class ConsumerSubscriptionStateTest {
         assertTrue(predicateEvaluated.get());
         assertEquals(tp0, fetchablePartitions.get(0));
     }
+
+    @Test
+    public void testAssignedTopicsOutsideTheSubscriptionBecomeFetchable() {
+        state.subscribe(Set.of(topic));
+        state.assignFromSubscribed(Set.of(tp0, t1p0));
+        state.seek(tp0, 0);
+        state.seek(t1p0, 0);
+        assertTrue(state.isFetchable(tp0));
+        assertFalse(state.isFetchable(t1p0));
+
+        assertTrue(state.subscribeToAssignedTopics(Set.of(tp0, t1p0)));
+
+        assertEquals(Set.of(topic, topic1), state.subscription());
+        assertTrue(state.isFetchable(t1p0));
+        assertFalse(state.subscribeToAssignedTopics(Set.of(tp0, t1p0)));
+
+        // the topics that are no longer assigned leave the subscription again
+        assertTrue(state.subscribeToAssignedTopics(Set.of(tp0)));
+        assertEquals(Set.of(topic), state.subscription());
+    }
+
+    @Test
+    public void testSubscribingToAssignedTopicsIgnoredWithoutTopicSubscription() {
+        assertFalse(state.subscribeToAssignedTopics(Set.of(tp0)));
+        assertTrue(state.subscription().isEmpty());
+    }
 }
