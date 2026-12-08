@@ -3033,20 +3033,6 @@ class StreamsGroupHeartbeatRequestManagerTest {
     }
 
     @Test
-    public void testResolvedSourceTopicsHashIsEchoedInEveryRequest() {
-        final StreamsRebalanceData regexData = regexRebalanceData();
-        final StreamsGroupHeartbeatRequestManager.HeartbeatState heartbeatState =
-            new StreamsGroupHeartbeatRequestManager.HeartbeatState(regexData, membershipManager, 1000, time);
-        when(membershipManager.state()).thenReturn(MemberState.STABLE);
-
-        assertEquals(0L, heartbeatState.buildRequestData().resolvedSourceTopicsHash());
-
-        regexData.setResolvedSourceTopics(new StreamsRebalanceData.ResolvedSourceTopics(42L, Map.of("0", Set.of(TOPIC_A_ID))));
-
-        assertEquals(42L, heartbeatState.buildRequestData().resolvedSourceTopicsHash());
-    }
-
-    @Test
     public void testResolvedSourceTopicsStoredBeforeMembershipManagerProcessesResponse() {
         final StreamsRebalanceData regexData = regexRebalanceData();
         try (
@@ -3070,7 +3056,6 @@ class StreamsGroupHeartbeatRequestManagerTest {
             final StreamsGroupHeartbeatResponseData responseData = new StreamsGroupHeartbeatResponseData()
                 .setMemberEpoch(MEMBER_EPOCH)
                 .setHeartbeatIntervalMs((int) RECEIVED_HEARTBEAT_INTERVAL_MS)
-                .setResolvedSourceTopicsHash(42L)
                 .setResolvedSourceTopics(List.of(
                     new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
                         .setSubtopologyId("0")
@@ -3082,16 +3067,16 @@ class StreamsGroupHeartbeatRequestManagerTest {
                 new StreamsGroupHeartbeatResponse(responseData)));
 
             final StreamsRebalanceData.ResolvedSourceTopics expected = new StreamsRebalanceData.ResolvedSourceTopics(
-                42L, Map.of("0", Set.of(TOPIC_A_ID)));
+                Map.of("0", Set.of(TOPIC_A_ID)));
             assertEquals(expected, seenByMembershipManager.get());
         }
     }
 
     @Test
-    public void testResolvedSourceTopicsKeptWhenResponseCarriesOnlyHash() {
+    public void testResolvedSourceTopicsKeptWhenResponseCarriesNoTopics() {
         final StreamsRebalanceData regexData = regexRebalanceData();
         final StreamsRebalanceData.ResolvedSourceTopics resolved =
-            new StreamsRebalanceData.ResolvedSourceTopics(42L, Map.of("0", Set.of(TOPIC_A_ID)));
+            new StreamsRebalanceData.ResolvedSourceTopics(Map.of("0", Set.of(TOPIC_A_ID)));
         regexData.setResolvedSourceTopics(resolved);
         try (
             final MockedConstruction<HeartbeatRequestState> ignored = mockConstruction(
@@ -3111,8 +3096,7 @@ class StreamsGroupHeartbeatRequestManagerTest {
                 null, "-1", time.milliseconds(), time.milliseconds(), false, null, null,
                 new StreamsGroupHeartbeatResponse(new StreamsGroupHeartbeatResponseData()
                     .setMemberEpoch(MEMBER_EPOCH)
-                    .setHeartbeatIntervalMs((int) RECEIVED_HEARTBEAT_INTERVAL_MS)
-                    .setResolvedSourceTopicsHash(42L))));
+                    .setHeartbeatIntervalMs((int) RECEIVED_HEARTBEAT_INTERVAL_MS))));
 
             assertEquals(resolved, regexData.resolvedSourceTopics());
         }

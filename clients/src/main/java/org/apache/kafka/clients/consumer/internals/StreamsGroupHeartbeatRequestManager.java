@@ -131,7 +131,6 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
             data.setMemberId(membershipManager.memberId());
             data.setMemberEpoch(membershipManager.memberEpoch());
             data.setEndpointInformationEpoch(endpointInformationEpoch);
-            data.setResolvedSourceTopicsHash(streamsRebalanceData.resolvedSourceTopics().hash());
             membershipManager.groupInstanceId().ifPresent(data::setInstanceId);
 
             boolean joining = membershipManager.state() == MemberState.JOINING;
@@ -802,7 +801,7 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
     /**
      * Stores the IDs of the source topics that the coordinator resolved the regular expressions to. This happens before
      * the membership manager processes the response, so that reconciliation sees the matched topics.
-     * The hash is kept even when the topics are unchanged, so that it is echoed in the next request.
+     * A response without topics leaves the stored ones unchanged.
      */
     private void storeResolvedSourceTopics(final StreamsGroupHeartbeatResponseData data) {
         final List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolved = data.resolvedSourceTopics();
@@ -814,7 +813,7 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
             topicIdsBySubtopology.put(subtopology.subtopologyId(), new HashSet<>(subtopology.topicIds()));
         }
         final StreamsRebalanceData.ResolvedSourceTopics newResolution =
-            new StreamsRebalanceData.ResolvedSourceTopics(data.resolvedSourceTopicsHash(), topicIdsBySubtopology);
+            new StreamsRebalanceData.ResolvedSourceTopics(topicIdsBySubtopology);
         if (!newResolution.equals(streamsRebalanceData.resolvedSourceTopics())) {
             logger.info("Received resolved source topics from the group coordinator: {}", newResolution);
             streamsRebalanceData.setResolvedSourceTopics(newResolution);

@@ -88,7 +88,7 @@ public class StreamsMembershipManager implements RequestManager {
             Collections.emptyMap(),
             Collections.emptyMap(),
             false,
-            0L
+            StreamsRebalanceData.ResolvedSourceTopics.NONE
         );
 
         public final long localEpoch;
@@ -96,22 +96,22 @@ public class StreamsMembershipManager implements RequestManager {
         public final Map<String, SortedSet<Integer>> standbyTasks;
         public final Map<String, SortedSet<Integer>> warmupTasks;
         public final boolean isGroupReady;
-        // Hash of the resolved source topics that the assignment was computed against; a change forces
+        // The resolved source topics that the assignment is mapped to partitions with; a change forces
         // reconciliation even when the tasks are the same, as the partitions of the tasks change.
-        public final long resolutionHash;
+        public final StreamsRebalanceData.ResolvedSourceTopics resolution;
 
         public LocalAssignment(final long localEpoch,
                                final Map<String, SortedSet<Integer>> activeTasks,
                                final Map<String, SortedSet<Integer>> standbyTasks,
                                final Map<String, SortedSet<Integer>> warmupTasks,
                                final boolean isGroupReady,
-                               final long resolutionHash) {
+                               final StreamsRebalanceData.ResolvedSourceTopics resolution) {
             this.localEpoch = localEpoch;
             this.activeTasks = activeTasks;
             this.standbyTasks = standbyTasks;
             this.warmupTasks = warmupTasks;
             this.isGroupReady = isGroupReady;
-            this.resolutionHash = resolutionHash;
+            this.resolution = resolution;
             if (localEpoch == NONE_EPOCH &&
                     (!activeTasks.isEmpty() || !standbyTasks.isEmpty() || !warmupTasks.isEmpty())) {
                 throw new IllegalArgumentException("Local epoch must be set if tasks are assigned.");
@@ -122,19 +122,19 @@ public class StreamsMembershipManager implements RequestManager {
                                              final Map<String, SortedSet<Integer>> standbyTasks,
                                              final Map<String, SortedSet<Integer>> warmupTasks,
                                              final boolean isGroupReady,
-                                             final long resolutionHash) {
+                                             final StreamsRebalanceData.ResolvedSourceTopics resolution) {
             if (localEpoch != NONE_EPOCH &&
                     activeTasks.equals(this.activeTasks) &&
                     standbyTasks.equals(this.standbyTasks) &&
                     warmupTasks.equals(this.warmupTasks) &&
                     isGroupReady == this.isGroupReady &&
-                    resolutionHash == this.resolutionHash
+                    resolution.equals(this.resolution)
             ) {
                 return Optional.empty();
             }
 
             long nextLocalEpoch = localEpoch + 1;
-            return Optional.of(new LocalAssignment(nextLocalEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, resolutionHash));
+            return Optional.of(new LocalAssignment(nextLocalEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, resolution));
         }
 
         @Override
@@ -145,7 +145,7 @@ public class StreamsMembershipManager implements RequestManager {
                 ", standbyTasks=" + standbyTasks +
                 ", warmupTasks=" + warmupTasks +
                 ", isGroupReady=" + isGroupReady +
-                ", resolutionHash=" + resolutionHash +
+                ", resolution=" + resolution +
                 '}';
         }
 
@@ -159,12 +159,12 @@ public class StreamsMembershipManager implements RequestManager {
                 Objects.equals(standbyTasks, that.standbyTasks) &&
                 Objects.equals(warmupTasks, that.warmupTasks) &&
                 isGroupReady == that.isGroupReady &&
-                resolutionHash == that.resolutionHash;
+                resolution.equals(that.resolution);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(localEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, resolutionHash);
+            return Objects.hash(localEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, resolution);
         }
     }
 
@@ -831,7 +831,7 @@ public class StreamsMembershipManager implements RequestManager {
 
     private boolean isTargetAssignmentOutdated(final boolean isGroupReady) {
         return isGroupReady != targetAssignment.isGroupReady
-            || streamsRebalanceData.resolvedSourceTopics().hash() != targetAssignment.resolutionHash;
+            || !streamsRebalanceData.resolvedSourceTopics().equals(targetAssignment.resolution);
     }
 
     /**
@@ -1161,7 +1161,7 @@ public class StreamsMembershipManager implements RequestManager {
                                                           Map<String, SortedSet<Integer>> warmupTasks,
                                                           boolean isGroupReady) {
         targetAssignment.updateWith(activeTasks, standbyTasks, warmupTasks, isGroupReady,
-                streamsRebalanceData.resolvedSourceTopics().hash())
+                streamsRebalanceData.resolvedSourceTopics())
             .ifPresent(updatedAssignment -> {
                 log.debug("Target assignment updated from {} to {}. Member will reconcile it on the next poll.",
                     targetAssignment, updatedAssignment);

@@ -28561,7 +28561,7 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
-    public void testStreamsGroupResolvedSourceTopicsAreReportedUntilMemberEchoesHash() {
+    public void testStreamsGroupResolvedSourceTopicsAreReportedWithTheMemberEpoch() {
         String groupId = "fooup";
         String memberId = Uuid.randomUuid().toString();
         String subtopology1 = "subtopology1";
@@ -28600,46 +28600,26 @@ public class GroupMetadataManagerTest {
         assignor.prepareGroupAssignment(
             Map.of(memberId, TaskAssignmentTestUtil.mkTasksTuple(TaskRole.ACTIVE, TaskAssignmentTestUtil.mkTasks(subtopology1, 0, 1, 2))));
 
-        // The member does not know the resolution yet, so it is sent the resolved topics.
+        // The member moves to a new epoch together with its assignment, so it is sent the resolved topics.
         result = context.streamsGroupHeartbeat(
             new StreamsGroupHeartbeatRequestData()
                 .setGroupId(groupId)
                 .setMemberId(memberId)
-                .setMemberEpoch(result.response().data().memberEpoch())
-                .setResolvedSourceTopicsHash(0L));
+                .setMemberEpoch(result.response().data().memberEpoch()));
         StreamsGroupHeartbeatResponseData data = result.response().data();
         assertNotNull(data.resolvedSourceTopics());
         assertEquals(1, data.resolvedSourceTopics().size());
         assertEquals(subtopology1, data.resolvedSourceTopics().get(0).subtopologyId());
         assertEquals(Set.of(foo1Id, foo2Id), new HashSet<>(data.resolvedSourceTopics().get(0).topicIds()));
 
-        // Once the member echoes the hash, the topics are not sent again.
-        long hash = data.resolvedSourceTopicsHash();
+        // As long as the epoch of the member does not change and it does not report its tasks, they are not sent again.
         result = context.streamsGroupHeartbeat(
             new StreamsGroupHeartbeatRequestData()
                 .setGroupId(groupId)
                 .setMemberId(memberId)
-                .setMemberEpoch(data.memberEpoch())
-                .setResolvedSourceTopicsHash(hash));
+                .setMemberEpoch(data.memberEpoch()));
+        assertEquals(data.memberEpoch(), result.response().data().memberEpoch());
         assertNull(result.response().data().resolvedSourceTopics());
-        assertEquals(hash, result.response().data().resolvedSourceTopicsHash());
-    }
-
-    @Test
-    public void testResolvedSourceTopicsHashChangesWhenATopicIsRecreated() {
-        Uuid original = Uuid.randomUuid();
-        Uuid recreated = Uuid.randomUuid();
-
-        long hash = GroupMetadataManager.resolvedSourceTopicsHash(List.of(
-            new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics().setSubtopologyId("0").setTopicIds(List.of(original))));
-
-        assertNotEquals(0L, hash);
-        assertEquals(hash, GroupMetadataManager.resolvedSourceTopicsHash(List.of(
-            new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics().setSubtopologyId("0").setTopicIds(List.of(original)))));
-        assertNotEquals(hash, GroupMetadataManager.resolvedSourceTopicsHash(List.of(
-            new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics().setSubtopologyId("0").setTopicIds(List.of(recreated)))));
-        assertNotEquals(hash, GroupMetadataManager.resolvedSourceTopicsHash(List.of(
-            new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics().setSubtopologyId("1").setTopicIds(List.of(original)))));
     }
 
     @Test

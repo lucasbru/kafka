@@ -88,7 +88,6 @@ public class SimNativeStreamsMember extends SimStreamsMember {
      * The hash of the resolved source topics that the member received last, or 0 if it has none. The member echoes it
      * in every heartbeat.
      */
-    long resolvedSourceTopicsHash;
     /** The source topics of the subtopologies that use regular expressions with their partition counts, as last received. */
     Map<Integer, Set<Uuid>> resolvedSourceTopics = new TreeMap<>();
 
@@ -223,7 +222,6 @@ public class SimNativeStreamsMember extends SimStreamsMember {
             .setStandbyTasks(taskIds(ownedStandby))
             .setWarmupTasks(taskIds(ownedWarmup));
         if (memberEpoch == 0) request.setTopology(topology.toRequest());
-        if (client.heartbeatVersion() >= 2) request.setResolvedSourceTopicsHash(resolvedSourceTopicsHash);
         // The client reports its offsets when they change and at an interval, so a member that restores a task
         // reports at every heartbeat, and the others now and then.
         if (client.heartbeatVersion() >= 1 && (restoresTasks() || env.rng().nextInt(3) == 0)) reportOffsets(request);
@@ -310,13 +308,14 @@ public class SimNativeStreamsMember extends SimStreamsMember {
                     scheduleHeartbeat(0);
                     return;
                 }
-                if (response.memberEpoch() != memberEpoch) {
+                boolean epochChanged = response.memberEpoch() != memberEpoch;
+                if (epochChanged) {
                     env.trace(name + " epoch " + memberEpoch + " -> " + response.memberEpoch());
                 }
                 memberEpoch = response.memberEpoch();
                 heartbeatIntervalMs = response.heartbeatIntervalMs();
                 checkSupported(response);
-                receiveResolvedSourceTopics(response);
+                receiveResolvedSourceTopics(response, epochChanged);
                 if (response.activeTasks() != null) {
                     Set<TaskId> active = tasks(response.activeTasks());
                     Set<TaskId> standby = tasks(response.standbyTasks());
@@ -382,13 +381,13 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     }
 
     /**
-     * Keeps the resolved source topics of the response. The coordinator sends them when the hash that the member
-     * echoed differs from the one of the group, so a response with a hash that the member does not hold must carry
-     * the topics.
+     * Keeps the resolved source topics of the response. The coordinator sends them together with the assignment and
+     * whenever the member epoch changes, so a ready group with regular expressions that moves the member to a new
+     * epoch or sends the assignment must send them.
      */
-    private void receiveResolvedSourceTopics(StreamsGroupHeartbeatResponseData response) {
+    private void receiveResolvedSourceTopics(StreamsGroupHeartbeatResponseData response, boolean epochChanged) {
         if (client.heartbeatVersion() < 2) {
-            if (response.resolvedSourceTopics() != null || response.resolvedSourceTopicsHash() != 0) {
+            if (response.resolvedSourceTopics() != null) {
                 env.violation("unsupported-resolution", name + " uses heartbeat version " + client.heartbeatVersion() +
                     " but gets resolved source topics");
             }
@@ -403,10 +402,10 @@ public class SimNativeStreamsMember extends SimStreamsMember {
                 env.count("resolution-changed");
             }
             resolvedSourceTopics = topics;
-            resolvedSourceTopicsHash = response.resolvedSourceTopicsHash();
-        } else if (response.resolvedSourceTopicsHash() != 0 && response.resolvedSourceTopicsHash() != resolvedSourceTopicsHash) {
-            env.violation("resolution-not-delivered", name + " holds the resolved source topics with hash " + resolvedSourceTopicsHash +
-                " but the response has hash " + response.resolvedSourceTopicsHash() + " without the topics");
+        } else if (topology.hasRegexes() && (epochChanged || response.activeTasks() != null)
+            && (response.status() == null || response.status().isEmpty())) {
+            env.violation("resolution-not-delivered", name + " gets " + (epochChanged ? "epoch " + memberEpoch : "its assignment") +
+                " of a ready group with regular expressions without the resolved source topics");
         }
     }
 
@@ -425,7 +424,6 @@ public class SimNativeStreamsMember extends SimStreamsMember {
         targetStandby = new TreeSet<>(TASK_ORDER);
         targetWarmup = new TreeSet<>(TASK_ORDER);
         memberEpoch = 0;
-        resolvedSourceTopicsHash = 0;
         resolvedSourceTopics = new TreeMap<>();
         scheduleHeartbeat(0);
     }

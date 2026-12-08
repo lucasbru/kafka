@@ -458,8 +458,7 @@ public class StreamsRebalanceData {
     }
 
     /**
-     * The topics that the group coordinator resolved the regular expressions of the subtopologies to, together with the
-     * hash that the coordinator assigned to this resolution. Empty if no subtopology uses regular expressions or if the
+     * The topics that the group coordinator resolved the regular expressions of the subtopologies to. Empty if no subtopology uses regular expressions or if the
      * coordinator has not sent a resolution yet.
      */
     public ResolvedSourceTopics resolvedSourceTopics() {
@@ -496,26 +495,19 @@ public class StreamsRebalanceData {
     }
 
     /**
-     * The topics that the regular expressions of the subtopologies resolved to, as the group coordinator sent them,
-     * together with the hash that the coordinator assigned to the resolution. The topics are identified by ID, the
-     * member looks up their names and partition counts in its own metadata.
+     * The topics that the regular expressions of the subtopologies resolved to, as the group coordinator sent them.
+     * The topics are identified by ID, the member looks up their names and partition counts in its own metadata.
      */
     public static class ResolvedSourceTopics {
 
-        public static final ResolvedSourceTopics NONE = new ResolvedSourceTopics(0, Map.of());
+        public static final ResolvedSourceTopics NONE = new ResolvedSourceTopics(Map.of());
 
-        private final long hash;
         private final Map<String, Set<Uuid>> topicIdsBySubtopology;
 
-        public ResolvedSourceTopics(final long hash, final Map<String, Set<Uuid>> topicIdsBySubtopology) {
-            this.hash = hash;
+        public ResolvedSourceTopics(final Map<String, Set<Uuid>> topicIdsBySubtopology) {
             final Map<String, Set<Uuid>> copy = new TreeMap<>();
             topicIdsBySubtopology.forEach((id, topics) -> copy.put(id, Set.copyOf(topics)));
             this.topicIdsBySubtopology = Collections.unmodifiableMap(copy);
-        }
-
-        public long hash() {
-            return hash;
         }
 
         /** Subtopology ID to the IDs of the topics that its regular expressions resolved to. */
@@ -539,17 +531,17 @@ public class StreamsRebalanceData {
                 return false;
             }
             final ResolvedSourceTopics that = (ResolvedSourceTopics) o;
-            return hash == that.hash && topicIdsBySubtopology.equals(that.topicIdsBySubtopology);
+            return topicIdsBySubtopology.equals(that.topicIdsBySubtopology);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(hash, topicIdsBySubtopology);
+            return Objects.hash(topicIdsBySubtopology);
         }
 
         @Override
         public String toString() {
-            return "ResolvedSourceTopics{hash=" + hash + ", topicIdsBySubtopology=" + topicIdsBySubtopology + '}';
+            return "ResolvedSourceTopics{topicIdsBySubtopology=" + topicIdsBySubtopology + '}';
         }
     }
 

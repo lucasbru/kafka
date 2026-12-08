@@ -349,8 +349,7 @@ public class StreamsMembershipManagerTest {
      * regular expression to the given topics, and the metadata knows the names and partition counts of the topics
      * except for those in {@code unknownToMetadata}.
      */
-    private void setupRegexSubtopology(final long hash,
-                                       final Map<String, Integer> matchedTopicsWithPartitionCounts,
+    private void setupRegexSubtopology(final Map<String, Integer> matchedTopicsWithPartitionCounts,
                                        final Set<String> unknownToMetadata) {
         lenient().when(streamsRebalanceData.subtopologies()).thenReturn(
             Map.of(
@@ -378,7 +377,7 @@ public class StreamsMembershipManagerTest {
         lenient().when(metadata.topicNames()).thenReturn(topicNames);
         lenient().when(streamsRebalanceData.hasSourceTopicRegexes()).thenReturn(true);
         lenient().when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(
-            new StreamsRebalanceData.ResolvedSourceTopics(hash, Map.of(SUBTOPOLOGY_ID_0, topicIds)));
+            new StreamsRebalanceData.ResolvedSourceTopics(Map.of(SUBTOPOLOGY_ID_0, topicIds)));
     }
 
     private static Uuid topicIdOf(final String topic) {
@@ -388,7 +387,7 @@ public class StreamsMembershipManagerTest {
     @Test
     public void testReconcilingRegexSubtopologyUsesResolvedTopicsAndPartitionCounts() {
         // topic-a only has one partition, so the task for partition 1 does not read from it
-        setupRegexSubtopology(7L, Map.of("topic-a", 1), Set.of());
+        setupRegexSubtopology(Map.of("topic-a", 1), Set.of());
         joining();
 
         reconcile(makeHeartbeatResponseWithActiveTasks(SUBTOPOLOGY_ID_0, List.of(PARTITION_0, PARTITION_1)));
@@ -412,7 +411,7 @@ public class StreamsMembershipManagerTest {
 
     @Test
     public void testReconciliationWaitsForMetadataOfTopicsThatAreOnlyKnownById() {
-        setupRegexSubtopology(7L, Map.of("topic-a", 1), Set.of("topic-a"));
+        setupRegexSubtopology(Map.of("topic-a", 1), Set.of("topic-a"));
         joining();
 
         reconcile(makeHeartbeatResponseWithActiveTasks(SUBTOPOLOGY_ID_0, List.of(PARTITION_0)));
@@ -423,7 +422,7 @@ public class StreamsMembershipManagerTest {
         assertEquals(MemberState.RECONCILING, membershipManager.state());
 
         // Once the metadata contains the topic, the next poll reconciles the assignment.
-        setupRegexSubtopology(7L, Map.of("topic-a", 1), Set.of());
+        setupRegexSubtopology(Map.of("topic-a", 1), Set.of());
         membershipManager.poll(time.milliseconds());
 
         final StreamsTasksAssignedEvent event = verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(
@@ -435,7 +434,7 @@ public class StreamsMembershipManagerTest {
 
     @Test
     public void testChangedResolutionReconcilesUnchangedTasksWithNewPartitions() {
-        setupRegexSubtopology(7L, Map.of(), Set.of());
+        setupRegexSubtopology(Map.of(), Set.of());
         final Set<StreamsRebalanceData.TaskId> activeTasks = Set.of(new StreamsRebalanceData.TaskId(SUBTOPOLOGY_ID_0, PARTITION_0));
         final TopicPartition topic0Partition0 = new TopicPartition(TOPIC_0, PARTITION_0);
         when(subscriptionState.assignedPartitions())
@@ -446,7 +445,7 @@ public class StreamsMembershipManagerTest {
         acknowledging(verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(activeTasks, Set.of(), Set.of()));
 
         // a topic that matches the regular expression is created; the task assignment is the same as before
-        setupRegexSubtopology(8L, Map.of("topic-a", 1), Set.of());
+        setupRegexSubtopology(Map.of("topic-a", 1), Set.of());
         reconcile(makeHeartbeatResponseWithoutAssignment());
 
         final StreamsTasksAssignedEvent event = verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(activeTasks, Set.of(), Set.of());

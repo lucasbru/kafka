@@ -4077,7 +4077,6 @@ public class RequestResponseTest {
                         .setSourceTopics(List.of((short) 0))
                         .setSourceTopicRegex(List.of((short) 0)))))));
         if (version >= 2) {
-            data.setResolvedSourceTopicsHash(42L);
         }
         return new StreamsGroupHeartbeatRequest.Builder(data).build(version);
     }
@@ -4136,7 +4135,6 @@ public class RequestResponseTest {
             data.setTopologyDescriptionRequired(true);
         }
         if (version >= 2) {
-            data.setResolvedSourceTopicsHash(42L);
             data.setResolvedSourceTopics(List.of(new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
                 .setSubtopologyId("0")
                 .setTopicIds(List.of(Uuid.randomUuid()))));

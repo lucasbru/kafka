@@ -255,6 +255,26 @@ public class StreamsGroupScenariosTest {
     }
 
     /**
+     * A topic that the regular expression matches is deleted and created again under the same name with the same
+     * number of partitions. The members get the ID of the new topic, although the names and the tasks are the same.
+     */
+    @Test
+    public void testRegexTopicRecreatedWithSameName() {
+        StreamsGroupSimulation sim = StreamsGroupSimulation.scripted(regexParams("regex", 2));
+        sim.addInstance(false);
+        sim.addInstance(false);
+        sim.startInstance(0);
+        sim.startInstance(1);
+        sim.at(10_000, "create in-0", () -> sim.createTopic("in-0", 2));
+        sim.at(11_000, "repair topics", sim::repairTopics);
+        sim.at(60_000, "delete in-0", () -> sim.deleteTopic("in-0"));
+        sim.at(60_500, "create in-0 again", () -> sim.createTopic("in-0", 2));
+        sim.runUntil(150_000);
+        sim.checkConvergenceNow();
+        assertEquals(List.of(), sim.violations());
+    }
+
+    /**
      * Partitions are added to the source topic that is co-partitioned with the topics that the regular expression
      * matches, so the group is not ready until the operator adds them to the other topics as well.
      */

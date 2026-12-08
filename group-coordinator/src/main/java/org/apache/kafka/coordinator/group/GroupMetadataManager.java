@@ -2183,7 +2183,6 @@ public class GroupMetadataManager {
      * @param clientTags          Used for rack-aware assignment algorithm, or null.
      * @param shutdownApplication Whether all Streams clients in the group should shut down.
      * @param memberEndpointEpoch The last endpoint information epoch seen by the group member.
-     * @param memberResolvedSourceTopicsHash The hash of the resolved source topics that the group member last received.
      * @param requestApiVersion   The api version of the StreamsGroupHeartbeat request.
      * @return A result containing the StreamsGroupHeartbeat response and a list of records to update the state machine.
      */
@@ -2208,7 +2207,6 @@ public class GroupMetadataManager {
         List<KeyValue> clientTags,
         boolean shutdownApplication,
         int memberEndpointEpoch,
-        long memberResolvedSourceTopicsHash,
         int requestApiVersion
     ) throws ApiException {
         final long currentTimeMs = time.milliseconds();
@@ -2501,7 +2499,8 @@ public class GroupMetadataManager {
         boolean hasOwnedTasksReported = ownedActiveTasks != null && ownedStandbyTasks != null && ownedWarmupTasks != null;
 
         // Echo the assignment when joining, when it changes, or when all owned task sets are reported.
-        if (isJoining || assignedTaskChanged || hasOwnedTasksReported) {
+        boolean assignmentSent = isJoining || assignedTaskChanged || hasOwnedTasksReported;
+        if (assignmentSent) {
             response.setActiveTasks(createStreamsGroupHeartbeatResponseTaskIdsFromEpochs(updatedMember.assignedTasks().activeTasksWithEpochs()));
             response.setStandbyTasks(createStreamsGroupHeartbeatResponseTaskIds(updatedMember.assignedTasks().standbyTasks()));
             response.setWarmupTasks(createStreamsGroupHeartbeatResponseTaskIds(updatedMember.assignedTasks().warmupTasks()));
@@ -2529,16 +2528,13 @@ public class GroupMetadataManager {
             response.setEndpointInformationEpoch(group.endpointInformationEpoch());
         }
 
-        if (requestApiVersion >= 2 && updatedConfiguredTopology.isReady() && updatedTopology.hasSourceTopicRegexes()) {
-            // Members map their tasks to topic partitions with the resolved source topics, so they get them whenever
-            // they differ from what they hold, together with the assignment that was computed for them.
-            List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolvedSourceTopics =
-                resolvedSourceTopics(updatedTopology, updatedConfiguredTopology, metadataImage);
-            long resolvedSourceTopicsHash = resolvedSourceTopicsHash(resolvedSourceTopics);
-            response.setResolvedSourceTopicsHash(resolvedSourceTopicsHash);
-            if (resolvedSourceTopicsHash != memberResolvedSourceTopicsHash) {
-                response.setResolvedSourceTopics(resolvedSourceTopics);
-            }
+        boolean memberEpochChanged = !Objects.equals(member.memberEpoch(), updatedMember.memberEpoch());
+        if (requestApiVersion >= 2 && updatedConfiguredTopology.isReady() && updatedTopology.hasSourceTopicRegexes()
+            && (memberEpochChanged || assignmentSent)) {
+            // Members map their tasks to topic partitions with the resolved source topics. A change of the resolution bumps
+            // the group epoch, so a member learns it with the member epoch that follows, even if its tasks stay the same.
+            // Whenever the assignment is sent, the resolution is sent along.
+            response.setResolvedSourceTopics(resolvedSourceTopics(updatedTopology, updatedConfiguredTopology, metadataImage));
         }
 
         Map<String, CreatableTopic> internalTopicsToBeCreated = Map.of();
@@ -2616,21 +2612,6 @@ public class GroupMetadataManager {
                 .setTopicIds(topicIds));
         });
         return result;
-    }
-
-    /**
-     * A hash over the subtopologies and the IDs of their resolved topics. It is never 0, which means that the member holds no resolution.
-     * Because it covers topic IDs, a topic that is deleted and created again under the same name changes the hash.
-     */
-    static long resolvedSourceTopicsHash(List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolvedSourceTopics) {
-        long hash = 1125899906842597L;
-        for (StreamsGroupHeartbeatResponseData.SubtopologySourceTopics subtopology : resolvedSourceTopics) {
-            hash = 31 * hash + subtopology.subtopologyId().hashCode();
-            for (Uuid topicId : subtopology.topicIds()) {
-                hash = 31 * hash + topicId.hashCode();
-            }
-        }
-        return hash == 0 ? 1 : hash;
     }
 
     /**
@@ -6634,7 +6615,6 @@ public class GroupMetadataManager {
                 request.clientTags(),
                 request.shutdownApplication(),
                 request.endpointInformationEpoch(),
-                request.resolvedSourceTopicsHash(),
                 context.requestVersion()
             );
         }
