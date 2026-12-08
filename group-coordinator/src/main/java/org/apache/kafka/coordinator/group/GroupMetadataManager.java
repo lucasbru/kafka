@@ -134,12 +134,12 @@ import org.apache.kafka.coordinator.group.generated.StreamsGroupMemberMetadataKe
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMemberMetadataValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMetadataKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupMetadataValue;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexKey;
+import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMemberKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMemberValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTargetAssignmentMetadataValue;
-import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexKey;
-import org.apache.kafka.coordinator.group.generated.StreamsGroupResolvedRegexValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyKey;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue;
 import org.apache.kafka.coordinator.group.metrics.GroupCoordinatorMetricsShard;
@@ -2593,7 +2593,8 @@ public class GroupMetadataManager {
     }
 
     /**
-     * The source topics of the subtopologies that use regular expressions, with the number of partitions of the topics.
+     * The IDs of the topics that the regular expressions of each subtopology resolve to, for the subtopologies that use regular
+     * expressions. Topics that the topology names explicitly are not included, the members know them.
      */
     private static List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolvedSourceTopics(
         StreamsTopology topology,
@@ -2606,30 +2607,27 @@ public class GroupMetadataManager {
             if (subtopology.sourceTopicRegexes().isEmpty()) {
                 return;
             }
-            List<StreamsGroupHeartbeatResponseData.TopicPartitionCount> topics = new ArrayList<>();
-            subtopology.sourceTopics().stream().sorted().forEach(topic ->
-                metadataImage.topicMetadata(topic).ifPresent(topicMetadata ->
-                    topics.add(new StreamsGroupHeartbeatResponseData.TopicPartitionCount()
-                        .setTopic(topic)
-                        .setNumPartitions(topicMetadata.partitionCount()))
-                ));
+            Set<String> explicitTopics = new HashSet<>(topology.subtopologies().get(subtopologyId).sourceTopics());
+            List<Uuid> topicIds = new ArrayList<>();
+            subtopology.sourceTopics().stream().sorted().filter(topic -> !explicitTopics.contains(topic)).forEach(topic ->
+                metadataImage.topicMetadata(topic).ifPresent(topicMetadata -> topicIds.add(topicMetadata.id())));
             result.add(new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
                 .setSubtopologyId(subtopologyId)
-                .setTopics(topics));
+                .setTopicIds(topicIds));
         });
         return result;
     }
 
     /**
-     * A hash over the topics, partition counts and subtopologies. It is never 0, which means that the member holds no resolution.
+     * A hash over the subtopologies and the IDs of their resolved topics. It is never 0, which means that the member holds no resolution.
+     * Because it covers topic IDs, a topic that is deleted and created again under the same name changes the hash.
      */
     static long resolvedSourceTopicsHash(List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolvedSourceTopics) {
         long hash = 1125899906842597L;
         for (StreamsGroupHeartbeatResponseData.SubtopologySourceTopics subtopology : resolvedSourceTopics) {
             hash = 31 * hash + subtopology.subtopologyId().hashCode();
-            for (StreamsGroupHeartbeatResponseData.TopicPartitionCount topic : subtopology.topics()) {
-                hash = 31 * hash + topic.topic().hashCode();
-                hash = 31 * hash + topic.numPartitions();
+            for (Uuid topicId : subtopology.topicIds()) {
+                hash = 31 * hash + topicId.hashCode();
             }
         }
         return hash == 0 ? 1 : hash;

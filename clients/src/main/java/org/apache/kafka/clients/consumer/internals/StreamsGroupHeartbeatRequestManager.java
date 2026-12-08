@@ -24,6 +24,7 @@ import org.apache.kafka.clients.consumer.internals.events.ErrorEvent;
 import org.apache.kafka.clients.consumer.internals.metrics.HeartbeatMetricsManager;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.errors.GroupAuthorizationException;
 import org.apache.kafka.common.errors.RetriableException;
 import org.apache.kafka.common.errors.UnsupportedVersionException;
@@ -44,6 +45,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -798,8 +800,8 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
     }
 
     /**
-     * Stores the source topics that the coordinator resolved the regular expressions to. This happens before the
-     * membership manager processes the response, so that reconciliation sees the partitions of the matched topics.
+     * Stores the IDs of the source topics that the coordinator resolved the regular expressions to. This happens before
+     * the membership manager processes the response, so that reconciliation sees the matched topics.
      * The hash is kept even when the topics are unchanged, so that it is echoed in the next request.
      */
     private void storeResolvedSourceTopics(final StreamsGroupHeartbeatResponseData data) {
@@ -807,16 +809,12 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
         if (resolved == null) {
             return;
         }
-        final Map<String, Map<String, Integer>> topicsBySubtopology = new HashMap<>();
+        final Map<String, Set<Uuid>> topicIdsBySubtopology = new HashMap<>();
         for (final StreamsGroupHeartbeatResponseData.SubtopologySourceTopics subtopology : resolved) {
-            final Map<String, Integer> topics = new HashMap<>();
-            for (final StreamsGroupHeartbeatResponseData.TopicPartitionCount topic : subtopology.topics()) {
-                topics.put(topic.topic(), topic.numPartitions());
-            }
-            topicsBySubtopology.put(subtopology.subtopologyId(), topics);
+            topicIdsBySubtopology.put(subtopology.subtopologyId(), new HashSet<>(subtopology.topicIds()));
         }
         final StreamsRebalanceData.ResolvedSourceTopics newResolution =
-            new StreamsRebalanceData.ResolvedSourceTopics(data.resolvedSourceTopicsHash(), topicsBySubtopology);
+            new StreamsRebalanceData.ResolvedSourceTopics(data.resolvedSourceTopicsHash(), topicIdsBySubtopology);
         if (!newResolution.equals(streamsRebalanceData.resolvedSourceTopics())) {
             logger.info("Received resolved source topics from the group coordinator: {}", newResolution);
             streamsRebalanceData.setResolvedSourceTopics(newResolution);

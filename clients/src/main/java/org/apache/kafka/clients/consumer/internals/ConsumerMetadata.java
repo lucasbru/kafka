@@ -79,8 +79,10 @@ public class ConsumerMetadata extends Metadata {
      */
     @Override
     public synchronized MetadataRequest.Builder newMetadataRequestBuilder() {
-        if (subscription.hasPatternSubscription()) {
-            // Consumer subscribed to client-side regex => request all topics to compute regex
+        if (subscription.hasPatternSubscription() || subscription.hasResolvedSourceTopicIds()) {
+            // Consumer subscribed to client-side regex => request all topics to compute regex.
+            // The same applies to a Streams member that received topic IDs from the coordinator: a request cannot
+            // mix topic names and topic IDs (the broker ignores the names), and the names of the IDs are not known.
             return MetadataRequest.Builder.allTopics();
         }
         if (subscription.hasRe2JPatternSubscription() && transientTopics.isEmpty()) {
@@ -134,11 +136,14 @@ public class ConsumerMetadata extends Metadata {
      *     <li>topic names the consumer subscribed to</li>
      *     <li>topic names that match a client-side regex the consumer subscribed to</li>
      *     <li>topic IDs that have been received in an assignment from the broker after the consumer subscribed to a broker-side regex</li>
+     *     <li>topic IDs that a Streams group coordinator resolved the regular expressions of the topology to</li>
      *     <li>topics involved in fetching offsets</li>
      * </ul>
      */
     @Override
     protected synchronized boolean retainTopic(String topicName, Uuid topicId, boolean isInternal, long nowMs) {
-        return retainTopic(topicName, isInternal, nowMs) || subscription.isAssignedFromRe2j(topicId);
+        return retainTopic(topicName, isInternal, nowMs)
+            || subscription.isAssignedFromRe2j(topicId)
+            || subscription.isResolvedSourceTopic(topicId);
     }
 }

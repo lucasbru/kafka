@@ -1795,17 +1795,18 @@ public class StreamsGroupSimulation {
 
     /**
      * After convergence, the group has resolved the regular expressions of the topology to the topics that exist, and
-     * every member knows the source topics and their partition counts.
+     * every member knows the IDs of the topics that the regular expressions matched.
      */
     private void checkResolution(StreamsGroup group, List<SimStreamsMember> running) {
         count("resolution-checked");
-        Map<Integer, Map<String, Integer>> expected = new TreeMap<>();
+        Map<Integer, Set<Uuid>> expected = new TreeMap<>();
         Set<String> expectedMatches = new TreeSet<>();
         for (SimTopology.Subtopology s : topology.subtopologies) {
             if (s.sourceTopicRegexes().isEmpty()) continue;
-            Map<String, Integer> partitions = new TreeMap<>();
-            topology.sources(s, metadata).forEach(topic -> partitions.put(topic, metadata.partitions(topic).getAsInt()));
-            expected.put(s.id(), partitions);
+            Set<Uuid> regexTopics = new HashSet<>();
+            topology.sources(s, metadata).stream().filter(topic -> !s.sourceTopics().contains(topic))
+                .forEach(topic -> regexTopics.add(metadata.id(topic)));
+            expected.put(s.id(), regexTopics);
         }
         topology.resolvedRegexTopics(metadata).values().forEach(expectedMatches::addAll);
         Set<String> resolved = new TreeSet<>();

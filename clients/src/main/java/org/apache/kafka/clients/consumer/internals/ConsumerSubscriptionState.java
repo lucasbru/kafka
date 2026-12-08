@@ -100,6 +100,12 @@ public class ConsumerSubscriptionState implements AbstractSubscriptionState {
     private Set<String> requestedSubscription = Collections.emptySet();
 
     /**
+     * IDs of the topics that a Streams group coordinator resolved the regular expressions of the topology to.
+     * The names of these topics are not known until their metadata is available.
+     */
+    private Set<Uuid> resolvedSourceTopicIds = Collections.emptySet();
+
+    /**
      * Topic IDs received in an assignment from the coordinator when using the Consumer rebalance protocol.
      * This will be used to include assigned topic IDs in metadata requests when the consumer
      * does not know the topic names (ex. when the user subscribes to a RE2J regex computed on the broker)
@@ -383,6 +389,7 @@ public class ConsumerSubscriptionState implements AbstractSubscriptionState {
     public synchronized void unsubscribe() {
         this.subscription = Collections.emptySet();
         this.requestedSubscription = Collections.emptySet();
+        this.resolvedSourceTopicIds = Collections.emptySet();
         this.groupSubscription = Collections.emptySet();
         this.assignment.clear();
         this.assignedTopicIds = Collections.emptySet();
@@ -999,6 +1006,23 @@ public class ConsumerSubscriptionState implements AbstractSubscriptionState {
                                                                   Collection<TopicPartition> addedPartitions) {
         assignFromSubscribed(fullAssignment);
         markPendingOnAssignedCallback(addedPartitions, true);
+    }
+
+    /**
+     * Sets the IDs of the topics that a Streams group coordinator resolved the regular expressions of the topology to.
+     * While the set is not empty, metadata is requested for all topics, because the names of the topics that the IDs
+     * belong to are not known, and the metadata of these topics is retained.
+     */
+    public synchronized void setResolvedSourceTopicIds(Set<Uuid> topicIds) {
+        this.resolvedSourceTopicIds = Set.copyOf(topicIds);
+    }
+
+    public synchronized boolean hasResolvedSourceTopicIds() {
+        return !resolvedSourceTopicIds.isEmpty();
+    }
+
+    public synchronized boolean isResolvedSourceTopic(Uuid topicId) {
+        return topicId != null && resolvedSourceTopicIds.contains(topicId);
     }
 
     /**

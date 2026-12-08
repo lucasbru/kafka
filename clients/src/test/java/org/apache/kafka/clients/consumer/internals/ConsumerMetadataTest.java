@@ -143,6 +143,36 @@ public class ConsumerMetadataTest {
     }
 
     @Test
+    public void testResolvedSourceTopicIdsRequestAllTopicsMetadata() {
+        subscription.subscribe(Set.of("explicit"));
+
+        try (ConsumerMetadata metadata = newConsumerMetadata(false)) {
+            assertFalse(metadata.newMetadataRequestBuilder().isAllTopics());
+
+            subscription.setResolvedSourceTopicIds(Set.of(Uuid.randomUuid()));
+            assertTrue(metadata.newMetadataRequestBuilder().isAllTopics());
+
+            subscription.setResolvedSourceTopicIds(Set.of());
+            assertFalse(metadata.newMetadataRequestBuilder().isAllTopics());
+        }
+    }
+
+    @Test
+    public void testResolvedSourceTopicsAreRetainedById() {
+        subscription.subscribe(Set.of("explicit"));
+        Uuid resolvedId = Uuid.randomUuid();
+        subscription.setResolvedSourceTopicIds(Set.of(resolvedId));
+
+        try (ConsumerMetadata metadata = newConsumerMetadata(false)) {
+            Map<String, Uuid> topicIds = Map.of("resolved", resolvedId, "explicit", Uuid.randomUuid(), "other", Uuid.randomUuid());
+            MetadataResponse response = RequestTestUtils.metadataUpdateWithIds(1, Map.of("resolved", 1, "explicit", 1, "other", 1), topicIds);
+            metadata.updateWithCurrentRequestVersion(response, false, time.milliseconds());
+
+            assertEquals(Set.of("resolved", "explicit"), metadata.fetch().topics());
+        }
+    }
+
+    @Test
     public void testSubscriptionToBrokerRegexAllowsTransientTopics() {
         // Subscribe to broker-side regex
         subscription.subscribe(new SubscriptionPattern("__.*"));

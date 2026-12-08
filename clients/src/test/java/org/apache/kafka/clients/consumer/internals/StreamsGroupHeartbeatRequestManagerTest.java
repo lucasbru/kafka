@@ -25,6 +25,7 @@ import org.apache.kafka.clients.consumer.internals.events.ErrorEvent;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.errors.DisconnectException;
 import org.apache.kafka.common.errors.GroupAuthorizationException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
@@ -104,6 +105,7 @@ class StreamsGroupHeartbeatRequestManagerTest {
     private static final long RECEIVED_ACCEPTABLE_RECOVERY_LAG = 4242;
     private static final int DEFAULT_MAX_POLL_INTERVAL_MS = 10000;
     private static final String GROUP_ID = "group-id";
+    private static final Uuid TOPIC_A_ID = Uuid.randomUuid();
     private static final String MEMBER_ID = "member-id";
     private static final int MEMBER_EPOCH = 1;
     private static final String INSTANCE_ID = "instance-id";
@@ -3039,7 +3041,7 @@ class StreamsGroupHeartbeatRequestManagerTest {
 
         assertEquals(0L, heartbeatState.buildRequestData().resolvedSourceTopicsHash());
 
-        regexData.setResolvedSourceTopics(new StreamsRebalanceData.ResolvedSourceTopics(42L, Map.of("0", Map.of("topic-a", 3))));
+        regexData.setResolvedSourceTopics(new StreamsRebalanceData.ResolvedSourceTopics(42L, Map.of("0", Set.of(TOPIC_A_ID))));
 
         assertEquals(42L, heartbeatState.buildRequestData().resolvedSourceTopicsHash());
     }
@@ -3072,10 +3074,7 @@ class StreamsGroupHeartbeatRequestManagerTest {
                 .setResolvedSourceTopics(List.of(
                     new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
                         .setSubtopologyId("0")
-                        .setTopics(List.of(
-                            new StreamsGroupHeartbeatResponseData.TopicPartitionCount().setTopic("explicit").setNumPartitions(2),
-                            new StreamsGroupHeartbeatResponseData.TopicPartitionCount().setTopic("topic-a").setNumPartitions(3)
-                        ))
+                        .setTopicIds(List.of(TOPIC_A_ID))
                 ));
             completeSuccessfulHeartbeat(heartbeatRequestManager, new ClientResponse(
                 new RequestHeader(ApiKeys.STREAMS_GROUP_HEARTBEAT, (short) 2, "", 1),
@@ -3083,9 +3082,8 @@ class StreamsGroupHeartbeatRequestManagerTest {
                 new StreamsGroupHeartbeatResponse(responseData)));
 
             final StreamsRebalanceData.ResolvedSourceTopics expected = new StreamsRebalanceData.ResolvedSourceTopics(
-                42L, Map.of("0", Map.of("explicit", 2, "topic-a", 3)));
+                42L, Map.of("0", Set.of(TOPIC_A_ID)));
             assertEquals(expected, seenByMembershipManager.get());
-            assertEquals(Map.of("explicit", 2, "topic-a", 3), regexData.resolvedSourceTopics().sourceTopics("0", regexData.subtopologies().get("0")));
         }
     }
 
@@ -3093,7 +3091,7 @@ class StreamsGroupHeartbeatRequestManagerTest {
     public void testResolvedSourceTopicsKeptWhenResponseCarriesOnlyHash() {
         final StreamsRebalanceData regexData = regexRebalanceData();
         final StreamsRebalanceData.ResolvedSourceTopics resolved =
-            new StreamsRebalanceData.ResolvedSourceTopics(42L, Map.of("0", Map.of("topic-a", 3)));
+            new StreamsRebalanceData.ResolvedSourceTopics(42L, Map.of("0", Set.of(TOPIC_A_ID)));
         regexData.setResolvedSourceTopics(resolved);
         try (
             final MockedConstruction<HeartbeatRequestState> ignored = mockConstruction(

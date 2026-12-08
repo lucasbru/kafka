@@ -96,6 +96,22 @@ public class ConsumerSubscriptionStateTest {
     }
 
     @Test
+    public void resolvedSourceTopicIds() {
+        Uuid resolved = Uuid.randomUuid();
+        assertFalse(state.hasResolvedSourceTopicIds());
+        assertFalse(state.isResolvedSourceTopic(resolved));
+        assertFalse(state.isResolvedSourceTopic(null));
+
+        state.setResolvedSourceTopicIds(Set.of(resolved));
+        assertTrue(state.hasResolvedSourceTopicIds());
+        assertTrue(state.isResolvedSourceTopic(resolved));
+        assertFalse(state.isResolvedSourceTopic(Uuid.randomUuid()));
+
+        state.unsubscribe();
+        assertFalse(state.hasResolvedSourceTopicIds());
+    }
+
+    @Test
     public void partitionAssignmentChangeOnTopicSubscription() {
         state.assignFromUser(Set.of(tp0, tp1));
         // assigned partitions should immediately change

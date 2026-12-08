@@ -4139,9 +4139,7 @@ public class RequestResponseTest {
             data.setResolvedSourceTopicsHash(42L);
             data.setResolvedSourceTopics(List.of(new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
                 .setSubtopologyId("0")
-                .setTopics(List.of(new StreamsGroupHeartbeatResponseData.TopicPartitionCount()
-                    .setTopic("regex-1")
-                    .setNumPartitions(3)))));
+                .setTopicIds(List.of(Uuid.randomUuid()))));
         }
         return new StreamsGroupHeartbeatResponse(data);
     }

@@ -16,6 +16,7 @@
  */
 package org.apache.kafka.clients.consumer.internals;
 
+import org.apache.kafka.clients.Metadata;
 import org.apache.kafka.clients.consumer.CloseOptions;
 import org.apache.kafka.clients.consumer.internals.events.BackgroundEvent;
 import org.apache.kafka.clients.consumer.internals.events.BackgroundEventHandler;
@@ -26,9 +27,11 @@ import org.apache.kafka.clients.consumer.internals.events.StreamsOnTasksAssigned
 import org.apache.kafka.clients.consumer.internals.events.StreamsOnTasksRevokedCallbackCompletedEvent;
 import org.apache.kafka.clients.consumer.internals.events.StreamsOnTasksRevokedCallbackNeededEvent;
 import org.apache.kafka.clients.consumer.internals.events.StreamsTasksAssignedEvent;
+import org.apache.kafka.common.Cluster;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.message.StreamsGroupHeartbeatResponseData;
 import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.protocol.Errors;
@@ -54,12 +57,14 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedSet;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -79,6 +84,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.inOrder;
@@ -120,6 +126,14 @@ public class StreamsMembershipManagerTest {
     private StreamsRebalanceData streamsRebalanceData;
 
     @Mock
+    private Metadata metadata;
+
+    @Mock
+    private Cluster cluster;
+
+    private Map<String, Map<String, Integer>> sourceTopicsWithPartitionCounts = Map.of();
+
+    @Mock
     private MemberStateListener memberStateListener;
 
     @Captor
@@ -140,10 +154,27 @@ public class StreamsMembershipManagerTest {
             streamsRebalanceData, subscriptionState, backgroundEventHandler,
             new LogContext("test"),
             time,
-            metrics
+            metrics,
+            metadata
         );
         membershipManager.registerStateListener(memberStateListener);
         lenient().when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(StreamsRebalanceData.ResolvedSourceTopics.NONE);
+        lenient().when(metadata.topicNames()).thenReturn(Map.of());
+        lenient().when(metadata.fetch()).thenReturn(cluster);
+        lenient().doAnswer(invocation -> {
+            sourceTopicsWithPartitionCounts = invocation.getArgument(0);
+            return null;
+        }).when(streamsRebalanceData).setSourceTopicsWithPartitionCounts(any());
+        lenient().when(streamsRebalanceData.sourceTopicsWithPartitionCounts(anyString())).thenAnswer(invocation -> {
+            final String subtopologyId = invocation.getArgument(0);
+            final Map<String, Integer> resolved = sourceTopicsWithPartitionCounts.get(subtopologyId);
+            if (resolved != null) {
+                return resolved;
+            }
+            final Map<String, Integer> explicitTopics = new TreeMap<>();
+            streamsRebalanceData.subtopologies().get(subtopologyId).sourceTopics().forEach(topic -> explicitTopics.put(topic, -1));
+            return explicitTopics;
+        });
         verifyInStateUnsubscribed(membershipManager);
     }
 
@@ -313,7 +344,14 @@ public class StreamsMembershipManagerTest {
         verifyThatNoTasksHaveBeenRevoked();
     }
 
-    private void setupRegexSubtopology(final StreamsRebalanceData.ResolvedSourceTopics resolved) {
+    /**
+     * Sets up a subtopology that names {@code TOPIC_0} and uses a regular expression. The coordinator resolved the
+     * regular expression to the given topics, and the metadata knows the names and partition counts of the topics
+     * except for those in {@code unknownToMetadata}.
+     */
+    private void setupRegexSubtopology(final long hash,
+                                       final Map<String, Integer> matchedTopicsWithPartitionCounts,
+                                       final Set<String> unknownToMetadata) {
         lenient().when(streamsRebalanceData.subtopologies()).thenReturn(
             Map.of(
                 SUBTOPOLOGY_ID_0,
@@ -327,14 +365,30 @@ public class StreamsMembershipManagerTest {
                 )
             )
         );
-        lenient().when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(resolved);
+        final Map<Uuid, String> topicNames = new HashMap<>();
+        final Set<Uuid> topicIds = new HashSet<>();
+        matchedTopicsWithPartitionCounts.forEach((topic, numPartitions) -> {
+            final Uuid topicId = topicIdOf(topic);
+            topicIds.add(topicId);
+            if (!unknownToMetadata.contains(topic)) {
+                topicNames.put(topicId, topic);
+                lenient().when(cluster.partitionCountForTopic(topic)).thenReturn(numPartitions);
+            }
+        });
+        lenient().when(metadata.topicNames()).thenReturn(topicNames);
+        lenient().when(streamsRebalanceData.hasSourceTopicRegexes()).thenReturn(true);
+        lenient().when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(
+            new StreamsRebalanceData.ResolvedSourceTopics(hash, Map.of(SUBTOPOLOGY_ID_0, topicIds)));
+    }
+
+    private static Uuid topicIdOf(final String topic) {
+        return new Uuid(topic.hashCode(), 42L);
     }
 
     @Test
     public void testReconcilingRegexSubtopologyUsesResolvedTopicsAndPartitionCounts() {
         // topic-a only has one partition, so the task for partition 1 does not read from it
-        setupRegexSubtopology(new StreamsRebalanceData.ResolvedSourceTopics(
-            7L, Map.of(SUBTOPOLOGY_ID_0, Map.of(TOPIC_0, 2, "topic-a", 1))));
+        setupRegexSubtopology(7L, Map.of("topic-a", 1), Set.of());
         joining();
 
         reconcile(makeHeartbeatResponseWithActiveTasks(SUBTOPOLOGY_ID_0, List.of(PARTITION_0, PARTITION_1)));
@@ -353,12 +407,35 @@ public class StreamsMembershipManagerTest {
         assertEquals(expectedPartitions, new HashSet<>(event.addedPartitions()));
         completeAssignment(event);
         verify(subscriptionState).subscribeToAssignedTopics(event.assignedPartitions());
+        verify(subscriptionState).setResolvedSourceTopicIds(Set.of(topicIdOf("topic-a")));
+    }
+
+    @Test
+    public void testReconciliationWaitsForMetadataOfTopicsThatAreOnlyKnownById() {
+        setupRegexSubtopology(7L, Map.of("topic-a", 1), Set.of("topic-a"));
+        joining();
+
+        reconcile(makeHeartbeatResponseWithActiveTasks(SUBTOPOLOGY_ID_0, List.of(PARTITION_0)));
+
+        // The metadata does not know the ID, so nothing is reconciled and a metadata update is requested.
+        verify(metadata).requestUpdate(true);
+        verify(backgroundEventHandler, never()).add(any(StreamsTasksAssignedEvent.class));
+        assertEquals(MemberState.RECONCILING, membershipManager.state());
+
+        // Once the metadata contains the topic, the next poll reconciles the assignment.
+        setupRegexSubtopology(7L, Map.of("topic-a", 1), Set.of());
+        membershipManager.poll(time.milliseconds());
+
+        final StreamsTasksAssignedEvent event = verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(
+            Set.of(new StreamsRebalanceData.TaskId(SUBTOPOLOGY_ID_0, PARTITION_0)), Set.of(), Set.of());
+        assertEquals(
+            Set.of(new TopicPartition(TOPIC_0, PARTITION_0), new TopicPartition("topic-a", PARTITION_0)),
+            new HashSet<>(event.assignedPartitions()));
     }
 
     @Test
     public void testChangedResolutionReconcilesUnchangedTasksWithNewPartitions() {
-        setupRegexSubtopology(new StreamsRebalanceData.ResolvedSourceTopics(
-            7L, Map.of(SUBTOPOLOGY_ID_0, Map.of(TOPIC_0, 1))));
+        setupRegexSubtopology(7L, Map.of(), Set.of());
         final Set<StreamsRebalanceData.TaskId> activeTasks = Set.of(new StreamsRebalanceData.TaskId(SUBTOPOLOGY_ID_0, PARTITION_0));
         final TopicPartition topic0Partition0 = new TopicPartition(TOPIC_0, PARTITION_0);
         when(subscriptionState.assignedPartitions())
@@ -369,8 +446,7 @@ public class StreamsMembershipManagerTest {
         acknowledging(verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(activeTasks, Set.of(), Set.of()));
 
         // a topic that matches the regular expression is created; the task assignment is the same as before
-        setupRegexSubtopology(new StreamsRebalanceData.ResolvedSourceTopics(
-            8L, Map.of(SUBTOPOLOGY_ID_0, Map.of(TOPIC_0, 1, "topic-a", 1))));
+        setupRegexSubtopology(8L, Map.of("topic-a", 1), Set.of());
         reconcile(makeHeartbeatResponseWithoutAssignment());
 
         final StreamsTasksAssignedEvent event = verifyOnTasksAssignedCallbackNeededEventAddedToBackgroundEventHandler(activeTasks, Set.of(), Set.of());
@@ -1646,7 +1722,7 @@ public class StreamsMembershipManagerTest {
                 GROUP_ID,
                 Optional.of(INSTANCE_ID),
                 streamsRebalanceData, subscriptionState, backgroundEventHandler,
-                new LogContext("test"), time, localMetrics
+                new LogContext("test"), time, localMetrics, metadata
             );
             assertEquals(StreamsGroupHeartbeatRequest.LEAVE_GROUP_STATIC_MEMBER_EPOCH, staticMember.leaveGroupEpoch());
         }
@@ -1660,7 +1736,7 @@ public class StreamsMembershipManagerTest {
                 GROUP_ID,
                 Optional.of(INSTANCE_ID),
                 streamsRebalanceData, subscriptionState, backgroundEventHandler,
-                new LogContext("test"), time, localMetrics
+                new LogContext("test"), time, localMetrics, metadata
             );
             staticMember.registerStateListener(memberStateListener);
             staticMember.onSubscriptionUpdated();
@@ -1726,7 +1802,8 @@ public class StreamsMembershipManagerTest {
                 backgroundEventHandler,
                 new LogContext("test"),
                 time,
-                localMetrics
+                localMetrics,
+                metadata
             );
             membershipManagerWithStaticMember.registerStateListener(memberStateListener);
             joining(membershipManagerWithStaticMember);

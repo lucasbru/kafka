@@ -178,15 +178,13 @@ public class DefaultStreamsRebalanceListener implements StreamsRebalanceListener
 
     private Set<TopicPartition> toTopicPartitions(final StreamsRebalanceData.TaskId task) {
         final StreamsRebalanceData.Subtopology subTopology = streamsRebalanceData.subtopologies().get(task.subtopologyId());
-        final Map<String, Integer> resolvedTopics =
-            streamsRebalanceData.resolvedSourceTopics().sourceTopics(task.subtopologyId(), subTopology);
+        final Map<String, Integer> resolvedTopics = streamsRebalanceData.sourceTopicsWithPartitionCounts(task.subtopologyId());
         // Topics matched by a regular expression can have fewer partitions than the task's partition id; those
-        // do not contribute a partition to the task.
-        final boolean usesRegexes = !subTopology.sourceTopicRegexes().isEmpty();
+        // do not contribute a partition to the task. The partition count of the other topics is not known (negative).
         return
             Stream.concat(
                     resolvedTopics.keySet().stream()
-                        .filter(t -> !usesRegexes || task.partitionId() < resolvedTopics.get(t)),
+                        .filter(t -> resolvedTopics.get(t) < 0 || task.partitionId() < resolvedTopics.get(t)),
                     subTopology.repartitionSourceTopics().keySet().stream()
                 )
                 .map(t -> new TopicPartition(t, task.partitionId()))

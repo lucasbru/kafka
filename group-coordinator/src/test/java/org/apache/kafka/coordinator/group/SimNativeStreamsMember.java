@@ -16,6 +16,7 @@
  */
 package org.apache.kafka.coordinator.group;
 
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.message.StreamsGroupHeartbeatRequestData;
 import org.apache.kafka.common.message.StreamsGroupHeartbeatResponseData;
 import org.apache.kafka.common.protocol.ApiKeys;
@@ -23,6 +24,7 @@ import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.StreamsGroupHeartbeatRequest;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -88,7 +90,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
      */
     long resolvedSourceTopicsHash;
     /** The source topics of the subtopologies that use regular expressions with their partition counts, as last received. */
-    Map<Integer, Map<String, Integer>> resolvedSourceTopics = new TreeMap<>();
+    Map<Integer, Set<Uuid>> resolvedSourceTopics = new TreeMap<>();
 
     SimNativeStreamsMember(
         Env env,
@@ -393,12 +395,9 @@ public class SimNativeStreamsMember extends SimStreamsMember {
             return;
         }
         if (response.resolvedSourceTopics() != null) {
-            Map<Integer, Map<String, Integer>> topics = new TreeMap<>();
-            response.resolvedSourceTopics().forEach(subtopology -> {
-                Map<String, Integer> partitions = new TreeMap<>();
-                subtopology.topics().forEach(topic -> partitions.put(topic.topic(), topic.numPartitions()));
-                topics.put(Integer.parseInt(subtopology.subtopologyId()), partitions);
-            });
+            Map<Integer, Set<Uuid>> topics = new TreeMap<>();
+            response.resolvedSourceTopics().forEach(subtopology ->
+                topics.put(Integer.parseInt(subtopology.subtopologyId()), new HashSet<>(subtopology.topicIds())));
             if (!topics.equals(resolvedSourceTopics)) {
                 env.trace(name + " gets resolved source topics " + topics);
                 env.count("resolution-changed");

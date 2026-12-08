@@ -16,6 +16,7 @@
  */
 package org.apache.kafka.clients.consumer.internals;
 
+import org.apache.kafka.clients.Metadata;
 import org.apache.kafka.clients.consumer.CloseOptions;
 import org.apache.kafka.clients.consumer.internals.events.BackgroundEventHandler;
 import org.apache.kafka.clients.consumer.internals.events.ErrorEvent;
@@ -42,12 +43,15 @@ import org.slf4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedSet;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -194,6 +198,12 @@ public class StreamsMembershipManager implements RequestManager {
     private MemberState state;
 
     /**
+     * Metadata of the consumer, used to look up the names and partition counts of the topics that the coordinator
+     * resolved the regular expressions of the topology to.
+     */
+    private final Metadata metadata;
+
+    /**
      * Group ID of the streams group the member will be part of, provided when creating the current
      * membership manager.
      */
@@ -319,8 +329,10 @@ public class StreamsMembershipManager implements RequestManager {
                                     final BackgroundEventHandler backgroundEventHandler,
                                     final LogContext logContext,
                                     final Time time,
-                                    final Metrics metrics) {
+                                    final Metrics metrics,
+                                    final Metadata metadata) {
         log = logContext.logger(StreamsMembershipManager.class);
+        this.metadata = metadata;
         this.state = MemberState.UNSUBSCRIBED;
         this.groupId = groupId;
         this.groupInstanceId = groupInstanceId;
@@ -1188,6 +1200,15 @@ public class StreamsMembershipManager implements RequestManager {
             return;
         }
 
+        subscriptionState.setResolvedSourceTopicIds(streamsRebalanceData.resolvedSourceTopics().allTopicIds());
+        final Optional<Map<String, Map<String, Integer>>> sourceTopics = resolveSourceTopics();
+        if (sourceTopics.isEmpty()) {
+            // The names or partition counts of some topics that the regular expressions resolved to are not in the
+            // metadata yet. The next poll retries, after the metadata update has been received.
+            return;
+        }
+        streamsRebalanceData.setSourceTopicsWithPartitionCounts(sourceTopics.get());
+
         markReconciliationInProgress();
 
         SortedSet<StreamsRebalanceData.TaskId> assignedActiveTasks = toTaskIdSet(targetAssignment.activeTasks);
@@ -1362,26 +1383,60 @@ public class StreamsMembershipManager implements RequestManager {
         return assignedPartitionsNotPreviouslyOwned;
     }
 
+    private boolean hasSourceTopicRegexes() {
+        return streamsRebalanceData.hasSourceTopicRegexes();
+    }
+
+    /**
+     * Looks up the names and partition counts of the topics that the regular expressions of each subtopology resolved
+     * to in the metadata, and adds the topics that the subtopology names. Requests a metadata update and returns empty
+     * if the metadata does not know all of them yet.
+     */
+    private Optional<Map<String, Map<String, Integer>>> resolveSourceTopics() {
+        final Map<String, Map<String, Integer>> result = new HashMap<>();
+        final Map<String, Set<Uuid>> topicIdsBySubtopology = streamsRebalanceData.resolvedSourceTopics().topicIdsBySubtopology();
+        final Map<Uuid, String> topicNames = metadata.topicNames();
+        final Set<Uuid> unresolved = new HashSet<>();
+        streamsRebalanceData.subtopologies().forEach((subtopologyId, subtopology) -> {
+            final Map<String, Integer> topics = new TreeMap<>();
+            subtopology.sourceTopics().forEach(topic -> topics.put(topic, -1));
+            if (!subtopology.sourceTopicRegexes().isEmpty()) {
+                for (final Uuid topicId : topicIdsBySubtopology.getOrDefault(subtopologyId, Set.of())) {
+                    final String topic = topicNames.get(topicId);
+                    final Integer numPartitions = topic == null ? null : metadata.fetch().partitionCountForTopic(topic);
+                    if (numPartitions == null) {
+                        unresolved.add(topicId);
+                    } else {
+                        topics.put(topic, numPartitions);
+                    }
+                }
+            }
+            result.put(subtopologyId, topics);
+        });
+        if (!unresolved.isEmpty()) {
+            log.debug("Topic IDs {} that the group coordinator resolved the regular expressions to are not in the metadata yet. " +
+                "Requesting a metadata update before reconciling.", unresolved);
+            metadata.requestUpdate(true);
+            return Optional.empty();
+        }
+        return Optional.of(result);
+    }
+
     /**
      * A task of a subtopology that reads from topics matched by a regular expression only reads the partitions that
      * exist: a matched topic with fewer partitions than the task's partition id contributes nothing to that task.
      * Topics named in the topology and repartition topics are assumed to have the partitions of every task.
      */
-    private boolean hasSourceTopicRegexes() {
-        return streamsRebalanceData.subtopologies().values().stream().anyMatch(s -> !s.sourceTopicRegexes().isEmpty());
-    }
-
     private boolean hasPartition(final String subtopologyId, final String topic, final int partitionId) {
         if (streamsRebalanceData.subtopologies().get(subtopologyId).sourceTopicRegexes().isEmpty()) {
             return true;
         }
         final Integer numPartitions = sourceTopicsWithPartitionCount(subtopologyId).get(topic);
-        return numPartitions == null || partitionId < numPartitions;
+        return numPartitions == null || numPartitions < 0 || partitionId < numPartitions;
     }
 
     private Map<String, Integer> sourceTopicsWithPartitionCount(final String subtopologyId) {
-        return streamsRebalanceData.resolvedSourceTopics()
-            .sourceTopics(subtopologyId, streamsRebalanceData.subtopologies().get(subtopologyId));
+        return streamsRebalanceData.sourceTopicsWithPartitionCounts(subtopologyId);
     }
 
     private SortedSet<TopicPartition> topicPartitionsForActiveTasks(final Map<String, SortedSet<Integer>> activeTasks) {

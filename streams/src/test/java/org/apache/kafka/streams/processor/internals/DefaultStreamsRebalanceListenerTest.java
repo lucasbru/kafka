@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -104,7 +105,9 @@ public class DefaultStreamsRebalanceListenerTest {
                 Set.of("source" + subtopologyId), Set.of(), Map.of(), Map.of(), Set.of()));
         }
         when(streamsRebalanceData.subtopologies()).thenReturn(subtopologies);
-        when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(StreamsRebalanceData.ResolvedSourceTopics.NONE);
+        when(streamsRebalanceData.sourceTopicsWithPartitionCounts(anyString())).thenAnswer(invocation ->
+            subtopologies.get((String) invocation.getArgument(0)).sourceTopics().stream()
+                .collect(Collectors.toMap(topic -> topic, topic -> -1)));
         return streamsRebalanceData;
     }
 
@@ -198,7 +201,9 @@ public class DefaultStreamsRebalanceListenerTest {
                 Set.of()
             )
         ));
-        when(streamsRebalanceData.resolvedSourceTopics()).thenReturn(StreamsRebalanceData.ResolvedSourceTopics.NONE);
+        when(streamsRebalanceData.sourceTopicsWithPartitionCounts(anyString())).thenAnswer(invocation ->
+            streamsRebalanceData.subtopologies().get((String) invocation.getArgument(0)).sourceTopics().stream()
+                .collect(Collectors.toMap(topic -> topic, topic -> -1)));
         createRebalanceListenerWithRebalanceData(streamsRebalanceData);
 
         final StreamsRebalanceData.Assignment assignment = new StreamsRebalanceData.Assignment(
@@ -241,8 +246,7 @@ public class DefaultStreamsRebalanceListenerTest {
             Map::of,
             Map::of
         );
-        streamsRebalanceData.setResolvedSourceTopics(new StreamsRebalanceData.ResolvedSourceTopics(
-            5L, Map.of("1", Map.of("explicit", 2, "topic-a", 1))));
+        streamsRebalanceData.setSourceTopicsWithPartitionCounts(Map.of("1", Map.of("explicit", -1, "topic-a", 1)));
         createRebalanceListenerWithRebalanceData(streamsRebalanceData);
 
         defaultStreamsRebalanceListener.onTasksAssigned(new StreamsRebalanceData.Assignment(

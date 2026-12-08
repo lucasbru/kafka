@@ -61,6 +61,10 @@ final class SimMetadata implements SimTopology.Topics {
         return Set.copyOf(topics.keySet());
     }
 
+    Uuid id(String topic) {
+        return topics.get(topic).id();
+    }
+
     boolean exists(String topic) {
         return topics.containsKey(topic);
     }

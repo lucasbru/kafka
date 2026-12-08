@@ -28569,12 +28569,15 @@ public class GroupMetadataManagerTest {
             new Subtopology().setSubtopologyId(subtopology1).setSourceTopicRegex(List.of("foo.*"))
         ));
 
+        Uuid foo1Id = Uuid.randomUuid();
+        Uuid foo2Id = Uuid.randomUuid();
         MockTaskAssignor assignor = new MockTaskAssignor("sticky");
         GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
             .withStreamsGroupTaskAssignors(List.of(assignor))
             .withMetadataImage(new MetadataImageBuilder()
-                .addTopic(Uuid.randomUuid(), "foo1", 2)
-                .addTopic(Uuid.randomUuid(), "foo2", 3)
+                .addTopic(foo1Id, "foo1", 2)
+                .addTopic(foo2Id, "foo2", 3)
+                .addTopic(Uuid.randomUuid(), "unrelated", 3)
                 .buildCoordinatorMetadataImage())
             .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, 0)
             .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNMENT_INTERVAL_MS_CONFIG, 0)
@@ -28608,11 +28611,7 @@ public class GroupMetadataManagerTest {
         assertNotNull(data.resolvedSourceTopics());
         assertEquals(1, data.resolvedSourceTopics().size());
         assertEquals(subtopology1, data.resolvedSourceTopics().get(0).subtopologyId());
-        assertEquals(
-            Map.of("foo1", 2, "foo2", 3),
-            data.resolvedSourceTopics().get(0).topics().stream().collect(
-                Collectors.toMap(StreamsGroupHeartbeatResponseData.TopicPartitionCount::topic, StreamsGroupHeartbeatResponseData.TopicPartitionCount::numPartitions))
-        );
+        assertEquals(Set.of(foo1Id, foo2Id), new HashSet<>(data.resolvedSourceTopics().get(0).topicIds()));
 
         // Once the member echoes the hash, the topics are not sent again.
         long hash = data.resolvedSourceTopicsHash();
@@ -28624,6 +28623,23 @@ public class GroupMetadataManagerTest {
                 .setResolvedSourceTopicsHash(hash));
         assertNull(result.response().data().resolvedSourceTopics());
         assertEquals(hash, result.response().data().resolvedSourceTopicsHash());
+    }
+
+    @Test
+    public void testResolvedSourceTopicsHashChangesWhenATopicIsRecreated() {
+        Uuid original = Uuid.randomUuid();
+        Uuid recreated = Uuid.randomUuid();
+
+        long hash = GroupMetadataManager.resolvedSourceTopicsHash(List.of(
+            new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics().setSubtopologyId("0").setTopicIds(List.of(original))));
+
+        assertNotEquals(0L, hash);
+        assertEquals(hash, GroupMetadataManager.resolvedSourceTopicsHash(List.of(
+            new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics().setSubtopologyId("0").setTopicIds(List.of(original)))));
+        assertNotEquals(hash, GroupMetadataManager.resolvedSourceTopicsHash(List.of(
+            new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics().setSubtopologyId("0").setTopicIds(List.of(recreated)))));
+        assertNotEquals(hash, GroupMetadataManager.resolvedSourceTopicsHash(List.of(
+            new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics().setSubtopologyId("1").setTopicIds(List.of(original)))));
     }
 
     @Test
