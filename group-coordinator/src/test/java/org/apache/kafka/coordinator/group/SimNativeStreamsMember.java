@@ -24,7 +24,6 @@ import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.StreamsGroupHeartbeatRequest;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -89,7 +88,7 @@ public class SimNativeStreamsMember extends SimStreamsMember {
      * in every heartbeat.
      */
     /** The source topics of the subtopologies that use regular expressions with their partition counts, as last received. */
-    Map<Integer, Set<Uuid>> resolvedSourceTopics = new TreeMap<>();
+    Map<Uuid, Integer> resolvedSourceTopics = new TreeMap<>();
 
     SimNativeStreamsMember(
         Env env,
@@ -381,9 +380,9 @@ public class SimNativeStreamsMember extends SimStreamsMember {
     }
 
     /**
-     * Keeps the resolved source topics of the response. The coordinator sends them together with the assignment and
-     * whenever the member epoch changes, so a ready group with regular expressions that moves the member to a new
-     * epoch or sends the assignment must send them.
+     * Keeps the resolved source topics of the response. The coordinator sends them whenever the member epoch in the
+     * response differs from the one in the request, so a ready group with regular expressions that moves the member
+     * to a new epoch must send them.
      */
     private void receiveResolvedSourceTopics(StreamsGroupHeartbeatResponseData response, boolean epochChanged) {
         if (client.heartbeatVersion() < 2) {
@@ -394,17 +393,16 @@ public class SimNativeStreamsMember extends SimStreamsMember {
             return;
         }
         if (response.resolvedSourceTopics() != null) {
-            Map<Integer, Set<Uuid>> topics = new TreeMap<>();
-            response.resolvedSourceTopics().forEach(subtopology ->
-                topics.put(Integer.parseInt(subtopology.subtopologyId()), new HashSet<>(subtopology.topicIds())));
+            Map<Uuid, Integer> topics = new TreeMap<>();
+            response.resolvedSourceTopics().forEach(topic -> topics.put(topic.topicId(), topic.partitionCount()));
             if (!topics.equals(resolvedSourceTopics)) {
                 env.trace(name + " gets resolved source topics " + topics);
                 env.count("resolution-changed");
             }
             resolvedSourceTopics = topics;
-        } else if (topology.hasRegexes() && (epochChanged || response.activeTasks() != null)
+        } else if (topology.hasRegexes() && epochChanged
             && (response.status() == null || response.status().isEmpty())) {
-            env.violation("resolution-not-delivered", name + " gets " + (epochChanged ? "epoch " + memberEpoch : "its assignment") +
+            env.violation("resolution-not-delivered", name + " gets epoch " + memberEpoch +
                 " of a ready group with regular expressions without the resolved source topics");
         }
     }

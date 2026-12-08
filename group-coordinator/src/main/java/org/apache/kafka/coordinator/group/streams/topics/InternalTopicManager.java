@@ -16,6 +16,7 @@
  */
 package org.apache.kafka.coordinator.group.streams.topics;
 
+import org.apache.kafka.common.internals.Topic;
 import org.apache.kafka.common.message.CreateTopicsRequestData.CreatableTopic;
 import org.apache.kafka.common.message.CreateTopicsRequestData.CreatableTopicConfig;
 import org.apache.kafka.common.message.CreateTopicsRequestData.CreatableTopicConfigCollection;
@@ -99,10 +100,9 @@ public class InternalTopicManager {
                                                      Time time,
                                                      Map<String, ResolvedRegularExpression> resolvedRegularExpressions) {
         final long startTimeMs = time.milliseconds();
-        final StreamsTopology topology = originalTopology.withResolvedSourceTopics(regex -> {
-            ResolvedRegularExpression resolved = resolvedRegularExpressions.get(regex);
-            return resolved == null ? Set.of() : existingTopics(resolved.topics(), metadataImage);
-        });
+        final Function<String, Set<String>> regexTopics = regex ->
+            regexTopics(groupId, resolvedRegularExpressions.get(regex), metadataImage);
+        final StreamsTopology topology = originalTopology.withResolvedSourceTopics(regexTopics);
         final Collection<StreamsGroupTopologyValue.Subtopology> subtopologies = topology.subtopologies().values();
 
         final Map<String, Collection<Set<String>>> copartitionGroupsBySubtopology =
@@ -115,8 +115,8 @@ public class InternalTopicManager {
         try {
             Optional<TopicConfigurationException> topicConfigurationException = Optional.empty();
 
-            throwOnMissingSourceTopics(topology, metadataImage, resolvedRegularExpressions);
-            throwOnAmbiguousSourceTopics(topology);
+            throwOnMissingSourceTopics(topology, metadataImage, resolvedRegularExpressions, regexTopics);
+            throwOnAmbiguousSourceTopics(originalTopology, regexTopics);
 
             Map<String, Integer> decidedPartitionCountsForInternalTopics =
                 decidePartitionCounts(log, topology, metadataImage, copartitionGroupsBySubtopology);
@@ -167,14 +167,32 @@ public class InternalTopicManager {
         }
     }
 
-    private static Set<String> existingTopics(Set<String> topics, CoordinatorMetadataImage metadataImage) {
-        Set<String> existing = new HashSet<>();
-        for (String topic : topics) {
-            if (metadataImage.topicMetadata(topic).isPresent()) {
-                existing.add(topic);
+    /**
+     * The topics that a resolved regular expression matches and that can be source topics: they exist, they are not Kafka-internal
+     * topics such as {@code __consumer_offsets}, and they are not internal topics of a Streams application with the group's
+     * application ID, which includes those of earlier versions of the topology. Empty if the regular expression is not resolved.
+     */
+    private static Set<String> regexTopics(String groupId,
+                                           ResolvedRegularExpression resolved,
+                                           CoordinatorMetadataImage metadataImage) {
+        if (resolved == null) {
+            return Set.of();
+        }
+        Set<String> topics = new HashSet<>();
+        for (String topic : resolved.topics()) {
+            if (metadataImage.topicMetadata(topic).isPresent() && !Topic.isInternal(topic) && !isApplicationInternalTopic(groupId, topic)) {
+                topics.add(topic);
             }
         }
-        return existing;
+        return topics;
+    }
+
+    /**
+     * Whether the topic is named like a repartition or changelog topic that Kafka Streams creates for the application with the given
+     * application ID.
+     */
+    private static boolean isApplicationInternalTopic(String applicationId, String topic) {
+        return topic.startsWith(applicationId + "-") && (topic.endsWith("-repartition") || topic.endsWith("-changelog"));
     }
 
     /**
@@ -183,7 +201,8 @@ public class InternalTopicManager {
      */
     private static void throwOnMissingSourceTopics(final StreamsTopology topology,
                                                    final CoordinatorMetadataImage metadataImage,
-                                                   final Map<String, ResolvedRegularExpression> resolvedRegularExpressions) {
+                                                   final Map<String, ResolvedRegularExpression> resolvedRegularExpressions,
+                                                   final Function<String, Set<String>> regexTopics) {
         TreeSet<String> sortedMissingTopics = new TreeSet<>();
         TreeSet<String> sortedUnresolvedRegexes = new TreeSet<>();
         TreeSet<String> sortedUnmatchedRegexes = new TreeSet<>();
@@ -197,7 +216,7 @@ public class InternalTopicManager {
                 ResolvedRegularExpression resolved = resolvedRegularExpressions.get(regex);
                 if (resolved == null) {
                     sortedUnresolvedRegexes.add(regex);
-                } else if (existingTopics(resolved.topics(), metadataImage).isEmpty()) {
+                } else if (regexTopics.apply(regex).isEmpty()) {
                     sortedUnmatchedRegexes.add(regex);
                 }
             }
@@ -219,25 +238,42 @@ public class InternalTopicManager {
     }
 
     /**
-     * Fails if a topic is a source topic of more than one subtopology. A task of a subtopology processes every source topic of the
-     * subtopology, so such a topic would be processed by the tasks of both subtopologies.
+     * Fails if a topic is read by more than one source of the topology: named by two subtopologies, named by one and matched by a
+     * regular expression, or matched by two regular expressions, within one subtopology or across subtopologies. Each topic must belong
+     * to exactly one source node, as the member routes its records to the source node whose name or regular expression matches it.
+     * The internal topics of the topology are never matched by a regular expression.
      */
-    private static void throwOnAmbiguousSourceTopics(final StreamsTopology topology) {
-        Map<String, TreeSet<String>> subtopologiesByTopic = new HashMap<>();
+    private static void throwOnAmbiguousSourceTopics(final StreamsTopology topology,
+                                                     final Function<String, Set<String>> regexTopics) {
+        Set<String> internalTopics = new HashSet<>();
+        topology.subtopologies().values().forEach(subtopology -> {
+            subtopology.repartitionSourceTopics().forEach(topic -> internalTopics.add(topic.name()));
+            subtopology.stateChangelogTopics().forEach(topic -> internalTopics.add(topic.name()));
+        });
+        Map<String, TreeSet<String>> sourcesByTopic = new TreeMap<>();
         for (StreamsGroupTopologyValue.Subtopology subtopology : topology.subtopologies().values()) {
             for (String sourceTopic : subtopology.sourceTopics()) {
-                subtopologiesByTopic.computeIfAbsent(sourceTopic, k -> new TreeSet<>()).add(subtopology.subtopologyId());
+                sourcesByTopic.computeIfAbsent(sourceTopic, k -> new TreeSet<>())
+                    .add("subtopology " + subtopology.subtopologyId());
+            }
+            for (String regex : subtopology.sourceTopicRegex()) {
+                for (String topic : regexTopics.apply(regex)) {
+                    if (!internalTopics.contains(topic)) {
+                        sourcesByTopic.computeIfAbsent(topic, k -> new TreeSet<>())
+                            .add("regular expression " + regex + " of subtopology " + subtopology.subtopologyId());
+                    }
+                }
             }
         }
         TreeSet<String> ambiguous = new TreeSet<>();
-        subtopologiesByTopic.forEach((topic, subtopologyIds) -> {
-            if (subtopologyIds.size() > 1) {
-                ambiguous.add(topic + " (subtopologies " + String.join(", ", subtopologyIds) + ")");
+        sourcesByTopic.forEach((topic, sources) -> {
+            if (sources.size() > 1) {
+                ambiguous.add(topic + " (" + String.join(", ", sources) + ")");
             }
         });
         if (!ambiguous.isEmpty()) {
             throw TopicConfigurationException.ambiguousSourceTopics(
-                "Topics " + summarizeTopics(ambiguous) + " are source topics of more than one subtopology.");
+                "Topics " + summarizeTopics(ambiguous) + " are read by more than one source of the topology.");
         }
     }
 

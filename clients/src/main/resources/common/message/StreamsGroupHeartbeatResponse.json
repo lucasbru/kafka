@@ -75,8 +75,8 @@
     { "name": "WarmupTasks", "type": "[]TaskIds", "versions": "0+", "nullableVersions": "0+", "default": "null",
       "about": "Assigned warm-up tasks for this client. Null if unchanged since last heartbeat." },
 
-    { "name": "ResolvedSourceTopics", "type": "[]SubtopologySourceTopics", "versions": "2+", "nullableVersions": "2+", "default": "null",
-      "about": "For each subtopology that uses regular expressions, the IDs of the topics that the regular expressions are resolved to. Null if the response does not carry an assignment and the member epoch did not change; the member then keeps the last topics it received." },
+    { "name": "ResolvedSourceTopics", "type": "[]ResolvedSourceTopic", "versions": "2+", "nullableVersions": "2+", "default": "null",
+      "about": "The topics that the regular expressions of the topology resolve to, across all subtopologies. Topics that the topology names explicitly are not included. Null if the member epoch did not change; the member then keeps the last topics it received." },
 
     { "name": "TopologyDescriptionRequired", "type": "bool", "versions": "1+", "default": "false",
       "about": "True if the broker does not have an up-to-date topology description for this group. The client should send the topology description via StreamsGroupTopologyDescriptionUpdate." },
@@ -97,11 +97,11 @@
     }
   ],
   "commonStructs": [
-    { "name": "SubtopologySourceTopics", "versions": "2+", "fields": [
-      { "name": "SubtopologyId", "type": "string", "versions": "2+",
-        "about": "The subtopology identifier." },
-      { "name": "TopicIds", "type": "[]uuid", "versions": "2+",
-        "about": "The IDs of all source topics of the subtopology that the regular expressions of the subtopology resolve to. The topics that the topology names explicitly are not included. The member resolves the IDs to topic names and partition counts with its own metadata." }
+    { "name": "ResolvedSourceTopic", "versions": "2+", "fields": [
+      { "name": "TopicId", "type": "uuid", "versions": "2+",
+        "about": "The topic ID. The member resolves it to the topic name with its own metadata, and matches the name against the regular expressions of its topology to find the source node." },
+      { "name": "PartitionCount", "type": "int32", "versions": "2+",
+        "about": "The number of partitions of the topic." }
     ]},
     { "name": "Status", "versions": "0+", "fields": [
       // Possible status codes

@@ -310,6 +310,15 @@ public class StreamsGroup implements Group {
     private final TimelineHashMap<String, ResolvedRegularExpression> resolvedRegularExpressions;
 
     /**
+     * The time and the metadata image version of the last completed resolution of the regular expressions. A resolution that does not
+     * change the topics of a regular expression is not written to the log, so the timestamp and version of the stored resolution can be
+     * older. This is soft state: after a failover the coordinator falls back to the stored resolutions and resolves again if they are
+     * due.
+     */
+    private long lastRegexRefreshTimeMs = 0L;
+    private long lastRegexRefreshVersion = -1L;
+
+    /**
      * The metadata refresh deadline. It consists of a timestamp in milliseconds together with the group epoch at the time of setting it.
      * The metadata refresh time is considered as a soft state (read that it is not stored in a timeline data structure). It is like this
      * because it is not persisted to the log. The group epoch is here to ensure that the metadata refresh deadline is invalidated if the
@@ -467,14 +476,26 @@ public class StreamsGroup implements Group {
      * @return The time of the last resolution of the regular expressions, or 0 if none is resolved.
      */
     public long lastResolvedRegularExpressionRefreshTimeMs() {
-        return resolvedRegularExpressions.values().stream().mapToLong(ResolvedRegularExpression::timestamp).max().orElse(0L);
+        return Math.max(
+            lastRegexRefreshTimeMs,
+            resolvedRegularExpressions.values().stream().mapToLong(ResolvedRegularExpression::timestamp).max().orElse(0L));
     }
 
     /**
      * @return The version of the metadata image of the oldest resolution of the regular expressions, or -1 if none is resolved.
      */
     public long lastResolvedRegularExpressionVersion() {
-        return resolvedRegularExpressions.values().stream().mapToLong(ResolvedRegularExpression::version).min().orElse(-1L);
+        long storedVersion = resolvedRegularExpressions.values().stream().mapToLong(ResolvedRegularExpression::version).min().orElse(-1L);
+        return resolvedRegularExpressions.isEmpty() ? storedVersion : Math.max(lastRegexRefreshVersion, storedVersion);
+    }
+
+    /**
+     * Records that all regular expressions of the topology were resolved at the given time against the given metadata image version,
+     * including those whose topics did not change.
+     */
+    public void setLastRegexRefresh(long timeMs, long version) {
+        lastRegexRefreshTimeMs = Math.max(lastRegexRefreshTimeMs, timeMs);
+        lastRegexRefreshVersion = Math.max(lastRegexRefreshVersion, version);
     }
 
     /**

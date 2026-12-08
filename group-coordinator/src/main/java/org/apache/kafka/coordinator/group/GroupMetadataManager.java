@@ -205,6 +205,7 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
@@ -2499,8 +2500,7 @@ public class GroupMetadataManager {
         boolean hasOwnedTasksReported = ownedActiveTasks != null && ownedStandbyTasks != null && ownedWarmupTasks != null;
 
         // Echo the assignment when joining, when it changes, or when all owned task sets are reported.
-        boolean assignmentSent = isJoining || assignedTaskChanged || hasOwnedTasksReported;
-        if (assignmentSent) {
+        if (isJoining || assignedTaskChanged || hasOwnedTasksReported) {
             response.setActiveTasks(createStreamsGroupHeartbeatResponseTaskIdsFromEpochs(updatedMember.assignedTasks().activeTasksWithEpochs()));
             response.setStandbyTasks(createStreamsGroupHeartbeatResponseTaskIds(updatedMember.assignedTasks().standbyTasks()));
             response.setWarmupTasks(createStreamsGroupHeartbeatResponseTaskIds(updatedMember.assignedTasks().warmupTasks()));
@@ -2528,12 +2528,11 @@ public class GroupMetadataManager {
             response.setEndpointInformationEpoch(group.endpointInformationEpoch());
         }
 
-        boolean memberEpochChanged = !Objects.equals(member.memberEpoch(), updatedMember.memberEpoch());
         if (requestApiVersion >= 2 && updatedConfiguredTopology.isReady() && updatedTopology.hasSourceTopicRegexes()
-            && (memberEpochChanged || assignmentSent)) {
+            && memberEpoch != updatedMember.memberEpoch()) {
             // Members map their tasks to topic partitions with the resolved source topics. A change of the resolution bumps
             // the group epoch, so a member learns it with the member epoch that follows, even if its tasks stay the same.
-            // Whenever the assignment is sent, the resolution is sent along.
+            // Comparing with the epoch of the request also covers a member that retries after losing a response.
             response.setResolvedSourceTopics(resolvedSourceTopics(updatedTopology, updatedConfiguredTopology, metadataImage));
         }
 
@@ -2589,28 +2588,29 @@ public class GroupMetadataManager {
     }
 
     /**
-     * The IDs of the topics that the regular expressions of each subtopology resolve to, for the subtopologies that use regular
-     * expressions. Topics that the topology names explicitly are not included, the members know them.
+     * The topics that the regular expressions of the topology resolve to, with their partition counts in the current metadata image.
+     * Topics that the topology names explicitly are not included. A topic is a source topic of one subtopology only, as the topology
+     * is not ready otherwise.
      */
-    private static List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolvedSourceTopics(
+    private static List<StreamsGroupHeartbeatResponseData.ResolvedSourceTopic> resolvedSourceTopics(
         StreamsTopology topology,
         ConfiguredTopology configuredTopology,
         CoordinatorMetadataImage metadataImage
     ) {
-        List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> result = new ArrayList<>();
-        SortedMap<String, ConfiguredSubtopology> subtopologies = configuredTopology.subtopologies().orElse(new TreeMap<>());
-        subtopologies.forEach((subtopologyId, subtopology) -> {
-            if (subtopology.sourceTopicRegexes().isEmpty()) {
-                return;
+        Set<String> regexTopics = new TreeSet<>();
+        configuredTopology.subtopologies().orElse(new TreeMap<>()).forEach((subtopologyId, subtopology) -> {
+            if (!subtopology.sourceTopicRegexes().isEmpty()) {
+                Set<String> explicitTopics = new HashSet<>(topology.subtopologies().get(subtopologyId).sourceTopics());
+                subtopology.sourceTopics().stream().filter(topic -> !explicitTopics.contains(topic)).forEach(regexTopics::add);
             }
-            Set<String> explicitTopics = new HashSet<>(topology.subtopologies().get(subtopologyId).sourceTopics());
-            List<Uuid> topicIds = new ArrayList<>();
-            subtopology.sourceTopics().stream().sorted().filter(topic -> !explicitTopics.contains(topic)).forEach(topic ->
-                metadataImage.topicMetadata(topic).ifPresent(topicMetadata -> topicIds.add(topicMetadata.id())));
-            result.add(new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
-                .setSubtopologyId(subtopologyId)
-                .setTopicIds(topicIds));
         });
+        List<StreamsGroupHeartbeatResponseData.ResolvedSourceTopic> result = new ArrayList<>();
+        for (String topic : regexTopics) {
+            metadataImage.topicMetadata(topic).ifPresent(topicMetadata -> result.add(
+                new StreamsGroupHeartbeatResponseData.ResolvedSourceTopic()
+                    .setTopicId(topicMetadata.id())
+                    .setPartitionCount(topicMetadata.partitionCount())));
+        }
         return result;
     }
 
@@ -2693,11 +2693,16 @@ public class GroupMetadataManager {
         Map<String, ResolvedRegularExpression> newResolutions = new HashMap<>(group.resolvedRegularExpressions());
         Set<String> topologyRegexes = topology.sourceTopicRegexes();
         resolvedRegularExpressions.forEach((regex, resolved) -> {
-            if (topologyRegexes.contains(regex)) {
+            ResolvedRegularExpression previous = newResolutions.get(regex);
+            // A resolution that matches the same topics as the stored one is not written again; the group keeps the time and
+            // version of the refresh in memory, so that the next refresh is not scheduled early.
+            if (topologyRegexes.contains(regex) && (previous == null || !previous.topics().equals(resolved.topics()))) {
                 newResolutions.put(regex, resolved);
                 records.add(newStreamsGroupResolvedRegexRecord(groupId, regex, resolved));
             }
         });
+        resolvedRegularExpressions.values().stream().findAny().ifPresent(resolved ->
+            group.setLastRegexRefresh(resolved.timestamp(), resolved.version()));
 
         long metadataHash = group.computeMetadataHash(
             metadataImage,

@@ -44,7 +44,6 @@ import org.slf4j.Logger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -56,7 +55,6 @@ import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import static java.util.Collections.unmodifiableList;
 
@@ -88,7 +86,7 @@ public class StreamsMembershipManager implements RequestManager {
             Collections.emptyMap(),
             Collections.emptyMap(),
             false,
-            StreamsRebalanceData.ResolvedSourceTopics.NONE
+            RegexSourceTopics.NONE
         );
 
         public final long localEpoch;
@@ -96,22 +94,22 @@ public class StreamsMembershipManager implements RequestManager {
         public final Map<String, SortedSet<Integer>> standbyTasks;
         public final Map<String, SortedSet<Integer>> warmupTasks;
         public final boolean isGroupReady;
-        // The resolved source topics that the assignment is mapped to partitions with; a change forces
-        // reconciliation even when the tasks are the same, as the partitions of the tasks change.
-        public final StreamsRebalanceData.ResolvedSourceTopics resolution;
+        // The topics that the regular expressions resolved to, which the tasks are mapped to partitions with. A
+        // change forces reconciliation even when the tasks are the same, as the partitions of the tasks change.
+        public final RegexSourceTopics regexSourceTopics;
 
         public LocalAssignment(final long localEpoch,
                                final Map<String, SortedSet<Integer>> activeTasks,
                                final Map<String, SortedSet<Integer>> standbyTasks,
                                final Map<String, SortedSet<Integer>> warmupTasks,
                                final boolean isGroupReady,
-                               final StreamsRebalanceData.ResolvedSourceTopics resolution) {
+                               final RegexSourceTopics regexSourceTopics) {
             this.localEpoch = localEpoch;
             this.activeTasks = activeTasks;
             this.standbyTasks = standbyTasks;
             this.warmupTasks = warmupTasks;
             this.isGroupReady = isGroupReady;
-            this.resolution = resolution;
+            this.regexSourceTopics = regexSourceTopics;
             if (localEpoch == NONE_EPOCH &&
                     (!activeTasks.isEmpty() || !standbyTasks.isEmpty() || !warmupTasks.isEmpty())) {
                 throw new IllegalArgumentException("Local epoch must be set if tasks are assigned.");
@@ -122,19 +120,35 @@ public class StreamsMembershipManager implements RequestManager {
                                              final Map<String, SortedSet<Integer>> standbyTasks,
                                              final Map<String, SortedSet<Integer>> warmupTasks,
                                              final boolean isGroupReady,
-                                             final StreamsRebalanceData.ResolvedSourceTopics resolution) {
+                                             final RegexSourceTopics regexSourceTopics) {
             if (localEpoch != NONE_EPOCH &&
                     activeTasks.equals(this.activeTasks) &&
                     standbyTasks.equals(this.standbyTasks) &&
                     warmupTasks.equals(this.warmupTasks) &&
                     isGroupReady == this.isGroupReady &&
-                    resolution.equals(this.resolution)
+                    regexSourceTopics.equals(this.regexSourceTopics)
             ) {
                 return Optional.empty();
             }
 
             long nextLocalEpoch = localEpoch + 1;
-            return Optional.of(new LocalAssignment(nextLocalEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, resolution));
+            return Optional.of(new LocalAssignment(nextLocalEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, regexSourceTopics));
+        }
+
+        LocalAssignment withRegexSourceTopics(final RegexSourceTopics regexSourceTopics) {
+            return new LocalAssignment(localEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, regexSourceTopics);
+        }
+
+        LocalAssignment withoutActiveTasks(final Map<String, SortedSet<Integer>> tasksToRemove) {
+            final Map<String, SortedSet<Integer>> remaining = new HashMap<>();
+            activeTasks.forEach((subtopologyId, partitionIds) -> {
+                final SortedSet<Integer> remainingPartitionIds = new TreeSet<>(partitionIds);
+                remainingPartitionIds.removeAll(tasksToRemove.getOrDefault(subtopologyId, Collections.emptySortedSet()));
+                if (!remainingPartitionIds.isEmpty()) {
+                    remaining.put(subtopologyId, remainingPartitionIds);
+                }
+            });
+            return new LocalAssignment(localEpoch, remaining, standbyTasks, warmupTasks, isGroupReady, regexSourceTopics);
         }
 
         @Override
@@ -145,7 +159,7 @@ public class StreamsMembershipManager implements RequestManager {
                 ", standbyTasks=" + standbyTasks +
                 ", warmupTasks=" + warmupTasks +
                 ", isGroupReady=" + isGroupReady +
-                ", resolution=" + resolution +
+                ", regexSourceTopics=" + regexSourceTopics +
                 '}';
         }
 
@@ -159,12 +173,81 @@ public class StreamsMembershipManager implements RequestManager {
                 Objects.equals(standbyTasks, that.standbyTasks) &&
                 Objects.equals(warmupTasks, that.warmupTasks) &&
                 isGroupReady == that.isGroupReady &&
-                resolution.equals(that.resolution);
+                regexSourceTopics.equals(that.regexSourceTopics);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(localEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, resolution);
+            return Objects.hash(localEpoch, activeTasks, standbyTasks, warmupTasks, isGroupReady, regexSourceTopics);
+        }
+    }
+
+    /**
+     * The topics that the regular expressions of the subtopologies resolved to, by name, with their partition counts
+     * and topic IDs.
+     */
+    static final class RegexSourceTopics {
+        static final RegexSourceTopics NONE = new RegexSourceTopics(Map.of(), Map.of());
+
+        // Subtopology ID to topic name to partition count.
+        private final Map<String, Map<String, Integer>> partitionCountsBySubtopology;
+        // Topic name to topic ID.
+        private final Map<String, Uuid> topicIds;
+
+        RegexSourceTopics(final Map<String, Map<String, Integer>> partitionCountsBySubtopology,
+                          final Map<String, Uuid> topicIds) {
+            final Map<String, Map<String, Integer>> copy = new TreeMap<>();
+            partitionCountsBySubtopology.forEach((subtopologyId, topics) -> copy.put(subtopologyId, Map.copyOf(topics)));
+            this.partitionCountsBySubtopology = Collections.unmodifiableMap(copy);
+            this.topicIds = Map.copyOf(topicIds);
+        }
+
+        /** Topic name to partition count of the topics that the regular expressions of the subtopology resolved to. */
+        Map<String, Integer> partitionCounts(final String subtopologyId) {
+            return partitionCountsBySubtopology.getOrDefault(subtopologyId, Map.of());
+        }
+
+        /** The names of the topics that are in both, but with a different topic ID. */
+        Set<String> topicsWithChangedId(final RegexSourceTopics other) {
+            final Set<String> changed = new TreeSet<>();
+            topicIds.forEach((topic, topicId) -> {
+                final Uuid otherTopicId = other.topicIds.get(topic);
+                if (otherTopicId != null && !otherTopicId.equals(topicId)) {
+                    changed.add(topic);
+                }
+            });
+            return changed;
+        }
+
+        RegexSourceTopics without(final Set<String> topics) {
+            final Map<String, Map<String, Integer>> remaining = new HashMap<>();
+            partitionCountsBySubtopology.forEach((subtopologyId, partitionCounts) -> {
+                final Map<String, Integer> remainingTopics = new HashMap<>(partitionCounts);
+                remainingTopics.keySet().removeAll(topics);
+                remaining.put(subtopologyId, remainingTopics);
+            });
+            final Map<String, Uuid> remainingTopicIds = new HashMap<>(topicIds);
+            remainingTopicIds.keySet().removeAll(topics);
+            return new RegexSourceTopics(remaining, remainingTopicIds);
+        }
+
+        @Override
+        public boolean equals(final Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            final RegexSourceTopics that = (RegexSourceTopics) o;
+            return partitionCountsBySubtopology.equals(that.partitionCountsBySubtopology) && topicIds.equals(that.topicIds);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(partitionCountsBySubtopology, topicIds);
+        }
+
+        @Override
+        public String toString() {
+            return "RegexSourceTopics{partitionCountsBySubtopology=" + partitionCountsBySubtopology +
+                ", topicIds=" + new TreeMap<>(topicIds) + '}';
         }
     }
 
@@ -289,6 +372,12 @@ public class StreamsMembershipManager implements RequestManager {
      * This is equal to LocalAssignment.NONE when we are not in a group, or we haven't reconciled any assignment yet.
      */
     private LocalAssignment currentAssignment = LocalAssignment.NONE;
+
+    /**
+     * The topics that were last logged as resolved by the group coordinator but not matching the regular expressions
+     * of exactly one subtopology, so that the warning is only logged when the set changes.
+     */
+    private Set<String> loggedUnmatchedTopics = Set.of();
 
     /**
      * AtomicBoolean to track whether the subscription is updated.
@@ -831,7 +920,7 @@ public class StreamsMembershipManager implements RequestManager {
 
     private boolean isTargetAssignmentOutdated(final boolean isGroupReady) {
         return isGroupReady != targetAssignment.isGroupReady
-            || !streamsRebalanceData.resolvedSourceTopics().equals(targetAssignment.resolution);
+            || !regexSourceTopics().equals(targetAssignment.regexSourceTopics);
     }
 
     /**
@@ -1160,8 +1249,7 @@ public class StreamsMembershipManager implements RequestManager {
                                                           Map<String, SortedSet<Integer>> standbyTasks,
                                                           Map<String, SortedSet<Integer>> warmupTasks,
                                                           boolean isGroupReady) {
-        targetAssignment.updateWith(activeTasks, standbyTasks, warmupTasks, isGroupReady,
-                streamsRebalanceData.resolvedSourceTopics())
+        targetAssignment.updateWith(activeTasks, standbyTasks, warmupTasks, isGroupReady, regexSourceTopics())
             .ifPresent(updatedAssignment -> {
                 log.debug("Target assignment updated from {} to {}. Member will reconcile it on the next poll.",
                     targetAssignment, updatedAssignment);
@@ -1200,26 +1288,25 @@ public class StreamsMembershipManager implements RequestManager {
             return;
         }
 
-        subscriptionState.setResolvedSourceTopicIds(streamsRebalanceData.resolvedSourceTopics().allTopicIds());
-        final Optional<Map<String, Map<String, Integer>>> sourceTopics = resolveSourceTopics();
-        if (sourceTopics.isEmpty()) {
-            // The names or partition counts of some topics that the regular expressions resolved to are not in the
-            // metadata yet. The next poll retries, after the metadata update has been received.
+        final LocalAssignment assignmentToReconcile = reconcilableAssignment();
+        if (assignmentToReconcile.equals(currentAssignment)) {
+            log.trace("Ignoring reconciliation attempt. The current assignment is the part of the target assignment " +
+                "that can be reconciled.");
             return;
         }
-        streamsRebalanceData.setSourceTopicsWithPartitionCounts(sourceTopics.get());
+        streamsRebalanceData.setSourceTopicsWithPartitionCounts(sourceTopicsWithPartitionCounts(assignmentToReconcile));
 
         markReconciliationInProgress();
 
-        SortedSet<StreamsRebalanceData.TaskId> assignedActiveTasks = toTaskIdSet(targetAssignment.activeTasks);
+        SortedSet<StreamsRebalanceData.TaskId> assignedActiveTasks = toTaskIdSet(assignmentToReconcile.activeTasks);
         SortedSet<StreamsRebalanceData.TaskId> ownedActiveTasks = toTaskIdSet(currentAssignment.activeTasks);
         SortedSet<StreamsRebalanceData.TaskId> activeTasksToRevoke = new TreeSet<>(ownedActiveTasks);
         activeTasksToRevoke.removeAll(assignedActiveTasks);
-        SortedSet<StreamsRebalanceData.TaskId> assignedStandbyTasks = toTaskIdSet(targetAssignment.standbyTasks);
+        SortedSet<StreamsRebalanceData.TaskId> assignedStandbyTasks = toTaskIdSet(assignmentToReconcile.standbyTasks);
         SortedSet<StreamsRebalanceData.TaskId> ownedStandbyTasks = toTaskIdSet(currentAssignment.standbyTasks);
-        SortedSet<StreamsRebalanceData.TaskId> assignedWarmupTasks = toTaskIdSet(targetAssignment.warmupTasks);
+        SortedSet<StreamsRebalanceData.TaskId> assignedWarmupTasks = toTaskIdSet(assignmentToReconcile.warmupTasks);
         SortedSet<StreamsRebalanceData.TaskId> ownedWarmupTasks = toTaskIdSet(currentAssignment.warmupTasks);
-        boolean isGroupReady = targetAssignment.isGroupReady;
+        boolean isGroupReady = assignmentToReconcile.isGroupReady;
 
         log.info("Assigned tasks with local epoch {} and group {}\n" +
                 "\tMember:                        {}\n" +
@@ -1230,7 +1317,7 @@ public class StreamsMembershipManager implements RequestManager {
                 "\tOwned standby tasks:           {}\n" +
                 "\tAssigned warm-up tasks:        {}\n" +
                 "\tOwned warm-up tasks:           {}\n",
-            targetAssignment.localEpoch,
+            assignmentToReconcile.localEpoch,
             isGroupReady ? "is ready" : "is not ready",
             memberId,
             assignedActiveTasks,
@@ -1245,32 +1332,30 @@ public class StreamsMembershipManager implements RequestManager {
         SortedSet<TopicPartition> ownedTopicPartitionsFromSubscriptionState = new TreeSet<>(TOPIC_PARTITION_COMPARATOR);
         ownedTopicPartitionsFromSubscriptionState.addAll(subscriptionState.assignedPartitions());
         SortedSet<TopicPartition> ownedTopicPartitionsFromAssignedTasks =
-            topicPartitionsForActiveTasks(currentAssignment.activeTasks);
-        // With regular expressions the topics of the tasks change with the resolution, so the partitions that the
-        // tasks had when they were assigned cannot be recomputed.
-        if (!hasSourceTopicRegexes()
-            && !ownedTopicPartitionsFromAssignedTasks.equals(ownedTopicPartitionsFromSubscriptionState)) {
+            topicPartitionsForActiveTasks(currentAssignment, currentAssignment.activeTasks);
+        if (!ownedTopicPartitionsFromAssignedTasks.equals(ownedTopicPartitionsFromSubscriptionState)) {
             throw new IllegalStateException("Owned partitions from subscription state and owned partitions from " +
                 "assigned active tasks are not equal. " +
                 "Owned partitions from subscription state: " + ownedTopicPartitionsFromSubscriptionState + ", " +
                 "Owned partitions from assigned active tasks: " + ownedTopicPartitionsFromAssignedTasks);
         }
-        SortedSet<TopicPartition> assignedTopicPartitions = topicPartitionsForActiveTasks(targetAssignment.activeTasks);
+        SortedSet<TopicPartition> assignedTopicPartitions =
+            topicPartitionsForActiveTasks(assignmentToReconcile, assignmentToReconcile.activeTasks);
         SortedSet<TopicPartition> partitionsToRevoke = new TreeSet<>(ownedTopicPartitionsFromSubscriptionState);
         partitionsToRevoke.removeAll(assignedTopicPartitions);
 
+        // The assignment is captured to ensure that acknowledging the current assignment is done with the same
+        // assignment that was used when this reconciliation was initiated.
+        final LocalAssignment currentTargetAssignment = assignmentToReconcile;
         final CompletableFuture<Void> tasksRevoked = revokeActiveTasks(activeTasksToRevoke);
 
         final CompletableFuture<Void> tasksRevokedAndAssigned = tasksRevoked.thenCompose(__ -> {
             if (!maybeAbortReconciliation()) {
-                return assignTasks(assignedActiveTasks, ownedTopicPartitionsFromSubscriptionState, assignedStandbyTasks, assignedWarmupTasks, isGroupReady);
+                return assignTasks(currentTargetAssignment, assignedActiveTasks, ownedTopicPartitionsFromSubscriptionState, assignedStandbyTasks, assignedWarmupTasks, isGroupReady);
             }
             return CompletableFuture.completedFuture(null);
         });
 
-        // The current target assignment is captured to ensure that acknowledging the current assignment is done with
-        // the same target assignment that was used when this reconciliation was initiated.
-        LocalAssignment currentTargetAssignment = targetAssignment;
         tasksRevokedAndAssigned.whenComplete((__, callbackError) -> {
             if (callbackError != null) {
                 log.error("Reconciliation failed for tasks {}",
@@ -1286,6 +1371,34 @@ public class StreamsMembershipManager implements RequestManager {
         });
     }
 
+    /**
+     * The part of the target assignment that the member can reconcile now. It differs from the target assignment
+     * only for topologies with regular expressions.
+     */
+    private LocalAssignment reconcilableAssignment() {
+        LocalAssignment assignmentToReconcile = targetAssignment;
+        final Set<String> topicsWithChangedId =
+            currentAssignment.regexSourceTopics.topicsWithChangedId(targetAssignment.regexSourceTopics);
+        if (!topicsWithChangedId.isEmpty()) {
+            // A topic that was deleted and created again with the same name has a new topic ID. Its partitions are
+            // first removed from the tasks, so that the consumer drops the positions in the old topic, and are added
+            // again by the next reconciliation.
+            log.info("Source topics {} have a new topic ID. Removing their partitions from the tasks before " +
+                "assigning the partitions of the new topics.", topicsWithChangedId);
+            assignmentToReconcile = targetAssignment.withRegexSourceTopics(
+                targetAssignment.regexSourceTopics.without(topicsWithChangedId));
+        }
+        final Map<String, SortedSet<Integer>> tasksWithoutPartitions = activeTasksWithoutPartitions(assignmentToReconcile);
+        if (!tasksWithoutPartitions.isEmpty()) {
+            // A task of a subtopology that only reads topics matched by regular expressions has no partitions while
+            // none of its topics is known yet. A task cannot be created without partitions, so the task is assigned
+            // once a heartbeat response updates the target assignment with its topics.
+            log.debug("Not assigning active tasks {} yet, because none of their source topics is known.", tasksWithoutPartitions);
+            assignmentToReconcile = assignmentToReconcile.withoutActiveTasks(tasksWithoutPartitions);
+        }
+        return assignmentToReconcile;
+    }
+
     private CompletableFuture<Void> revokeActiveTasks(final SortedSet<StreamsRebalanceData.TaskId> activeTasksToRevoke) {
         if (activeTasksToRevoke.isEmpty()) {
             return CompletableFuture.completedFuture(null);
@@ -1295,7 +1408,7 @@ public class StreamsMembershipManager implements RequestManager {
             .map(StreamsRebalanceData.TaskId::toString)
             .collect(Collectors.joining(", ")));
 
-        final SortedSet<TopicPartition> partitionsToRevoke = topicPartitionsForActiveTasks(activeTasksToRevoke);
+        final SortedSet<TopicPartition> partitionsToRevoke = topicPartitionsForActiveTasks(currentAssignment, activeTasksToRevoke);
         log.debug("Marking partitions pending for revocation: {}", partitionsToRevoke);
         subscriptionState.markPendingRevocation(partitionsToRevoke);
 
@@ -1313,7 +1426,8 @@ public class StreamsMembershipManager implements RequestManager {
         return tasksRevoked;
     }
 
-    private CompletableFuture<Void> assignTasks(final SortedSet<StreamsRebalanceData.TaskId> activeTasksToAssign,
+    private CompletableFuture<Void> assignTasks(final LocalAssignment assignment,
+                                                final SortedSet<StreamsRebalanceData.TaskId> activeTasksToAssign,
                                                 final SortedSet<TopicPartition> ownedPartitions,
                                                 final SortedSet<StreamsRebalanceData.TaskId> standbyTasksToAssign,
                                                 final SortedSet<StreamsRebalanceData.TaskId> warmupTasksToAssign,
@@ -1330,7 +1444,7 @@ public class StreamsMembershipManager implements RequestManager {
                 .collect(Collectors.joining(", "))
         );
 
-        final SortedSet<TopicPartition> partitionsToAssign = topicPartitionsForActiveTasks(activeTasksToAssign);
+        final SortedSet<TopicPartition> partitionsToAssign = topicPartitionsForActiveTasks(assignment, activeTasksToAssign);
         final SortedSet<TopicPartition> partitionsToAssignNotPreviouslyOwned =
             partitionsToAssignNotPreviouslyOwned(partitionsToAssign, ownedPartitions);
 
@@ -1368,7 +1482,7 @@ public class StreamsMembershipManager implements RequestManager {
             .map(StreamsRebalanceData.TaskId::toString)
             .collect(Collectors.joining(", ")));
 
-        final SortedSet<TopicPartition> partitionsToRelease = topicPartitionsForActiveTasks(activeTasksToRelease);
+        final SortedSet<TopicPartition> partitionsToRelease = topicPartitionsForActiveTasks(currentAssignment, activeTasksToRelease);
         log.debug("Marking lost partitions pending for revocation: {}", partitionsToRelease);
         subscriptionState.markPendingRevocation(partitionsToRelease);
 
@@ -1388,86 +1502,126 @@ public class StreamsMembershipManager implements RequestManager {
     }
 
     /**
-     * Looks up the names and partition counts of the topics that the regular expressions of each subtopology resolved
-     * to in the metadata, and adds the topics that the subtopology names. Requests a metadata update and returns empty
-     * if the metadata does not know all of them yet.
+     * Maps the topics that the group coordinator resolved the regular expressions to onto the subtopologies. The
+     * names of the topics are looked up in the metadata, falling back to the names of the topics that the current
+     * assignment reads, and matched against the regular expressions of the subtopologies.
+     * <p>
+     * A topic whose name is not known yet is left out and a metadata update is requested; a later heartbeat response
+     * updates the target assignment once the name is known. A topic that matches the regular expressions of no
+     * subtopology, or of more than one, is left out, since the member cannot tell which tasks read it.
      */
-    private Optional<Map<String, Map<String, Integer>>> resolveSourceTopics() {
-        final Map<String, Map<String, Integer>> result = new HashMap<>();
-        final Map<String, Set<Uuid>> topicIdsBySubtopology = streamsRebalanceData.resolvedSourceTopics().topicIdsBySubtopology();
-        final Map<Uuid, String> topicNames = metadata.topicNames();
-        final Set<Uuid> unresolved = new HashSet<>();
-        streamsRebalanceData.subtopologies().forEach((subtopologyId, subtopology) -> {
-            final Map<String, Integer> topics = new TreeMap<>();
-            subtopology.sourceTopics().forEach(topic -> topics.put(topic, -1));
-            if (!subtopology.sourceTopicRegexes().isEmpty()) {
-                for (final Uuid topicId : topicIdsBySubtopology.getOrDefault(subtopologyId, Set.of())) {
-                    final String topic = topicNames.get(topicId);
-                    final Integer numPartitions = topic == null ? null : metadata.fetch().partitionCountForTopic(topic);
-                    if (numPartitions == null) {
-                        unresolved.add(topicId);
-                    } else {
-                        topics.put(topic, numPartitions);
-                    }
-                }
-            }
-            result.put(subtopologyId, topics);
-        });
-        if (!unresolved.isEmpty()) {
-            log.debug("Topic IDs {} that the group coordinator resolved the regular expressions to are not in the metadata yet. " +
-                "Requesting a metadata update before reconciling.", unresolved);
-            metadata.requestUpdate(true);
-            return Optional.empty();
+    private RegexSourceTopics regexSourceTopics() {
+        if (!hasSourceTopicRegexes()) {
+            return RegexSourceTopics.NONE;
         }
-        return Optional.of(result);
+        final Map<Uuid, Integer> partitionCounts = streamsRebalanceData.resolvedSourceTopics().partitionCountsByTopicId();
+        subscriptionState.setResolvedSourceTopicIds(partitionCounts.keySet());
+        final Map<Uuid, String> topicNames = metadata.topicNames();
+        final Map<Uuid, String> ownedTopicNames = new HashMap<>();
+        currentAssignment.regexSourceTopics.topicIds.forEach((topic, topicId) -> ownedTopicNames.put(topicId, topic));
+
+        final Map<String, Map<String, Integer>> partitionCountsBySubtopology = new HashMap<>();
+        final Map<String, Uuid> topicIds = new HashMap<>();
+        final Set<Uuid> unknownTopicIds = new TreeSet<>();
+        final Map<String, Set<String>> unmatchedTopics = new TreeMap<>();
+        partitionCounts.forEach((topicId, partitionCount) -> {
+            String topic = topicNames.get(topicId);
+            if (topic == null) {
+                topic = ownedTopicNames.get(topicId);
+            }
+            if (topic == null) {
+                unknownTopicIds.add(topicId);
+                return;
+            }
+            final Set<String> subtopologies = streamsRebalanceData.subtopologiesMatchingSourceTopicRegexes(topic);
+            if (subtopologies.size() != 1) {
+                unmatchedTopics.put(topic, subtopologies);
+                return;
+            }
+            partitionCountsBySubtopology.computeIfAbsent(subtopologies.iterator().next(), __ -> new HashMap<>())
+                .put(topic, partitionCount);
+            topicIds.put(topic, topicId);
+        });
+        if (!unknownTopicIds.isEmpty()) {
+            log.debug("Topic IDs {} that the group coordinator resolved the regular expressions to are not in the " +
+                "metadata yet. Requesting a metadata update.", unknownTopicIds);
+            metadata.requestUpdate(true);
+        }
+        if (!unmatchedTopics.keySet().equals(loggedUnmatchedTopics)) {
+            loggedUnmatchedTopics = unmatchedTopics.keySet();
+            if (!unmatchedTopics.isEmpty()) {
+                log.warn("Ignoring topics that the group coordinator resolved the regular expressions to, because " +
+                    "they do not match the regular expressions of exactly one subtopology on this member. Topic to " +
+                    "matching subtopologies: {}", unmatchedTopics);
+            }
+        }
+        return new RegexSourceTopics(partitionCountsBySubtopology, topicIds);
     }
 
     /**
-     * A task of a subtopology that reads from topics matched by a regular expression only reads the partitions that
-     * exist: a matched topic with fewer partitions than the task's partition id contributes nothing to that task.
-     * Topics named in the topology and repartition topics are assumed to have the partitions of every task.
+     * The source topics of each subtopology with their partition counts in the given assignment. Topics that the
+     * subtopology names have the count {@code -1}, because they are assumed to have the partitions of every task.
      */
-    private boolean hasPartition(final String subtopologyId, final String topic, final int partitionId) {
-        if (streamsRebalanceData.subtopologies().get(subtopologyId).sourceTopicRegexes().isEmpty()) {
-            return true;
-        }
-        final Integer numPartitions = sourceTopicsWithPartitionCount(subtopologyId).get(topic);
-        return numPartitions == null || numPartitions < 0 || partitionId < numPartitions;
+    private Map<String, Map<String, Integer>> sourceTopicsWithPartitionCounts(final LocalAssignment assignment) {
+        final Map<String, Map<String, Integer>> result = new HashMap<>();
+        streamsRebalanceData.subtopologies().keySet().forEach(subtopologyId ->
+            result.put(subtopologyId, sourceTopicsWithPartitionCounts(assignment, subtopologyId)));
+        return result;
     }
 
-    private Map<String, Integer> sourceTopicsWithPartitionCount(final String subtopologyId) {
-        return streamsRebalanceData.sourceTopicsWithPartitionCounts(subtopologyId);
+    private Map<String, Integer> sourceTopicsWithPartitionCounts(final LocalAssignment assignment, final String subtopologyId) {
+        final Map<String, Integer> topics = new TreeMap<>();
+        streamsRebalanceData.subtopologies().get(subtopologyId).sourceTopics().forEach(topic -> topics.put(topic, -1));
+        topics.putAll(assignment.regexSourceTopics.partitionCounts(subtopologyId));
+        return topics;
     }
 
-    private SortedSet<TopicPartition> topicPartitionsForActiveTasks(final Map<String, SortedSet<Integer>> activeTasks) {
-        final SortedSet<TopicPartition> topicPartitions = new TreeSet<>(TOPIC_PARTITION_COMPARATOR);
-        activeTasks.forEach((subtopologyId, partitionIds) ->
-            Stream.concat(
-                sourceTopicsWithPartitionCount(subtopologyId).keySet().stream(),
-                streamsRebalanceData.subtopologies().get(subtopologyId).repartitionSourceTopics().keySet().stream()
-            ).forEach(topic -> {
-                for (final int partitionId : partitionIds) {
-                    if (hasPartition(subtopologyId, topic, partitionId)) {
-                        topicPartitions.add(new TopicPartition(topic, partitionId));
-                    }
+    /**
+     * The partitions of the source and repartition topics of a task. A topic that the regular expressions resolved to
+     * contributes a partition only if it has more partitions than the partition id of the task.
+     */
+    private void addTopicPartitions(final LocalAssignment assignment,
+                                    final String subtopologyId,
+                                    final int partitionId,
+                                    final SortedSet<TopicPartition> topicPartitions) {
+        sourceTopicsWithPartitionCounts(assignment, subtopologyId).forEach((topic, partitionCount) -> {
+            if (partitionCount < 0 || partitionId < partitionCount) {
+                topicPartitions.add(new TopicPartition(topic, partitionId));
+            }
+        });
+        streamsRebalanceData.subtopologies().get(subtopologyId).repartitionSourceTopics().keySet()
+            .forEach(topic -> topicPartitions.add(new TopicPartition(topic, partitionId)));
+    }
+
+    private Map<String, SortedSet<Integer>> activeTasksWithoutPartitions(final LocalAssignment assignment) {
+        final Map<String, SortedSet<Integer>> tasksWithoutPartitions = new TreeMap<>();
+        assignment.activeTasks.forEach((subtopologyId, partitionIds) -> {
+            for (final int partitionId : partitionIds) {
+                final SortedSet<TopicPartition> topicPartitions = new TreeSet<>(TOPIC_PARTITION_COMPARATOR);
+                addTopicPartitions(assignment, subtopologyId, partitionId, topicPartitions);
+                if (topicPartitions.isEmpty()) {
+                    tasksWithoutPartitions.computeIfAbsent(subtopologyId, __ -> new TreeSet<>()).add(partitionId);
                 }
-            })
-        );
+            }
+        });
+        return tasksWithoutPartitions;
+    }
+
+    private SortedSet<TopicPartition> topicPartitionsForActiveTasks(final LocalAssignment assignment,
+                                                                    final Map<String, SortedSet<Integer>> activeTasks) {
+        final SortedSet<TopicPartition> topicPartitions = new TreeSet<>(TOPIC_PARTITION_COMPARATOR);
+        activeTasks.forEach((subtopologyId, partitionIds) -> {
+            for (final int partitionId : partitionIds) {
+                addTopicPartitions(assignment, subtopologyId, partitionId, topicPartitions);
+            }
+        });
         return topicPartitions;
     }
 
-    private SortedSet<TopicPartition> topicPartitionsForActiveTasks(final SortedSet<StreamsRebalanceData.TaskId> activeTasks) {
+    private SortedSet<TopicPartition> topicPartitionsForActiveTasks(final LocalAssignment assignment,
+                                                                    final SortedSet<StreamsRebalanceData.TaskId> activeTasks) {
         final SortedSet<TopicPartition> topicPartitions = new TreeSet<>(TOPIC_PARTITION_COMPARATOR);
-        activeTasks.forEach(task ->
-            Stream.concat(
-                sourceTopicsWithPartitionCount(task.subtopologyId()).keySet().stream(),
-                streamsRebalanceData.subtopologies().get(task.subtopologyId()).repartitionSourceTopics().keySet().stream()
-            ).forEach(topic -> {
-                if (hasPartition(task.subtopologyId(), topic, task.partitionId())) {
-                    topicPartitions.add(new TopicPartition(topic, task.partitionId()));
-                }
-            })
-        );
+        activeTasks.forEach(task -> addTopicPartitions(assignment, task.subtopologyId(), task.partitionId(), topicPartitions));
         return topicPartitions;
     }
 

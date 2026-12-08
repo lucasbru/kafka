@@ -45,7 +45,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -799,21 +798,21 @@ public class StreamsGroupHeartbeatRequestManager implements RequestManager {
     }
 
     /**
-     * Stores the IDs of the source topics that the coordinator resolved the regular expressions to. This happens before
-     * the membership manager processes the response, so that reconciliation sees the matched topics.
-     * A response without topics leaves the stored ones unchanged.
+     * Stores the IDs and partition counts of the source topics that the coordinator resolved the regular expressions
+     * to. This happens before the membership manager processes the response, so that reconciliation sees the matched
+     * topics. A response without topics leaves the stored ones unchanged.
      */
     private void storeResolvedSourceTopics(final StreamsGroupHeartbeatResponseData data) {
-        final List<StreamsGroupHeartbeatResponseData.SubtopologySourceTopics> resolved = data.resolvedSourceTopics();
+        final List<StreamsGroupHeartbeatResponseData.ResolvedSourceTopic> resolved = data.resolvedSourceTopics();
         if (resolved == null) {
             return;
         }
-        final Map<String, Set<Uuid>> topicIdsBySubtopology = new HashMap<>();
-        for (final StreamsGroupHeartbeatResponseData.SubtopologySourceTopics subtopology : resolved) {
-            topicIdsBySubtopology.put(subtopology.subtopologyId(), new HashSet<>(subtopology.topicIds()));
+        final Map<Uuid, Integer> partitionCountsByTopicId = new HashMap<>();
+        for (final StreamsGroupHeartbeatResponseData.ResolvedSourceTopic topic : resolved) {
+            partitionCountsByTopicId.put(topic.topicId(), topic.partitionCount());
         }
         final StreamsRebalanceData.ResolvedSourceTopics newResolution =
-            new StreamsRebalanceData.ResolvedSourceTopics(topicIdsBySubtopology);
+            new StreamsRebalanceData.ResolvedSourceTopics(partitionCountsByTopicId);
         if (!newResolution.equals(streamsRebalanceData.resolvedSourceTopics())) {
             logger.info("Received resolved source topics from the group coordinator: {}", newResolution);
             streamsRebalanceData.setResolvedSourceTopics(newResolution);

@@ -159,6 +159,55 @@ class InternalTopicManagerTest {
         assertTrue(configuredTopology.topicConfigurationException().get().getMessage().contains("input-1"));
     }
 
+    @Test
+    void testConfigureTopicsFailsOnTopicMatchedByTwoRegularExpressionsOfOneSubtopology() {
+        MetadataImage metadataImage = new MetadataImageBuilder()
+            .addTopic(Uuid.randomUuid(), "input-1", 2)
+            .addTopic(Uuid.randomUuid(), "input-2", 2)
+            .build();
+        StreamsTopology topology = new StreamsTopology(1, Map.of(
+            SUBTOPOLOGY_1, new Subtopology()
+                .setSubtopologyId(SUBTOPOLOGY_1)
+                .setSourceTopicRegex(List.of("input-.*", ".*-1"))));
+
+        ConfiguredTopology configuredTopology = InternalTopicManager.configureTopics(
+            LOG, "test-group", "test-member", 0, topology, new KRaftCoordinatorMetadataImage(metadataImage), TIME,
+            Map.of("input-.*", resolved("input-1", "input-2"), ".*-1", resolved("input-1")));
+
+        assertEquals(Optional.empty(), configuredTopology.subtopologies());
+        assertEquals(Status.AMBIGUOUS_SOURCE_TOPICS, configuredTopology.topicConfigurationException().get().status());
+        assertEquals("Topics input-1 (regular expression .*-1 of subtopology subtopology1, regular expression input-.* " +
+                "of subtopology subtopology1) are read by more than one source of the topology.",
+            configuredTopology.topicConfigurationException().get().getMessage());
+    }
+
+    @Test
+    void testConfigureTopicsIgnoresInternalTopicsMatchedByRegularExpression() {
+        MetadataImage metadataImage = new MetadataImageBuilder()
+            .addTopic(Uuid.randomUuid(), "input-1", 2)
+            .addTopic(Uuid.randomUuid(), "__consumer_offsets", 50)
+            .addTopic(Uuid.randomUuid(), "test-group-old-repartition", 2)
+            .addTopic(Uuid.randomUuid(), "test-group-store-changelog", 2)
+            .addTopic(Uuid.randomUuid(), "other-app-store-changelog", 2)
+            .build();
+        StreamsTopology topology = new StreamsTopology(1, Map.of(
+            SUBTOPOLOGY_1, new Subtopology()
+                .setSubtopologyId(SUBTOPOLOGY_1)
+                .setSourceTopicRegex(List.of(".*"))));
+
+        ConfiguredTopology configuredTopology = InternalTopicManager.configureTopics(
+            LOG, "test-group", "test-member", 0, topology, new KRaftCoordinatorMetadataImage(metadataImage), TIME,
+            Map.of(".*", resolved("input-1", "__consumer_offsets", "test-group-old-repartition",
+                "test-group-store-changelog", "other-app-store-changelog")));
+
+        // Kafka's internal topics and the internal topics of this application are not source topics. The internal
+        // topics of other applications are.
+        assertEquals(Optional.empty(), configuredTopology.topicConfigurationException());
+        assertEquals(
+            Set.of("input-1", "other-app-store-changelog"),
+            configuredTopology.subtopologies().get().get(SUBTOPOLOGY_1).sourceTopics());
+    }
+
     private static ConfiguredTopology configureRegexTopology(MetadataImage metadataImage, Map<String, ResolvedRegularExpression> resolved) {
         StreamsTopology topology = new StreamsTopology(1, Map.of(
             SUBTOPOLOGY_1, new Subtopology()

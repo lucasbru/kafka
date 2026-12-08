@@ -28561,6 +28561,64 @@ public class GroupMetadataManagerTest {
     }
 
     @Test
+    public void testStreamsGroupRegexRefreshWithUnchangedTopicsWritesNoRecord() {
+        String groupId = "fooup";
+        String memberId = Uuid.randomUuid().toString();
+        Topology topology = new Topology().setSubtopologies(List.of(
+            new Subtopology().setSubtopologyId("subtopology1").setSourceTopicRegex(List.of("foo.*"))
+        ));
+        MockTaskAssignor assignor = new MockTaskAssignor("sticky");
+        GroupMetadataManagerTestContext context = new GroupMetadataManagerTestContext.Builder()
+            .withStreamsGroupTaskAssignors(List.of(assignor))
+            .withMetadataImage(new MetadataImageBuilder()
+                .addTopic(Uuid.randomUuid(), "foo1", 2)
+                .buildCoordinatorMetadataImage())
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, 0)
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNMENT_INTERVAL_MS_CONFIG, 0)
+            .withConfig(GroupCoordinatorConfig.STREAMS_GROUP_ASSIGNOR_OFFLOAD_ENABLE_CONFIG, false)
+            .build();
+        context.time.sleep(GroupMetadataManager.REGEX_BATCH_REFRESH_MIN_INTERVAL_MS + 1);
+
+        CoordinatorResult<StreamsGroupHeartbeatResult, CoordinatorRecord> result = context.streamsGroupHeartbeat(
+            new StreamsGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(0)
+                .setRebalanceTimeoutMs(1500)
+                .setTopology(topology)
+                .setActiveTasks(List.of())
+                .setStandbyTasks(List.of())
+                .setWarmupTasks(List.of()));
+        context.processTask(GroupMetadataManager.streamsRegexRefreshKey(groupId));
+        StreamsGroup group = context.groupMetadataManager.streamsGroup(groupId);
+        int epochAfterFirstResolution = group.groupEpoch();
+        assignor.prepareGroupAssignment(
+            Map.of(memberId, TaskAssignmentTestUtil.mkTasksTuple(TaskRole.ACTIVE, TaskAssignmentTestUtil.mkTasks("subtopology1", 0, 1))));
+
+        // After the refresh interval, the regular expression is resolved again to the same topics.
+        context.time.sleep(GroupCoordinatorConfig.STREAMS_GROUP_REGEX_REFRESH_INTERVAL_MS_DEFAULT + 1);
+        result = context.streamsGroupHeartbeat(
+            new StreamsGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(result.response().data().memberEpoch()));
+        assertTrue(context.executor.isScheduled(GroupMetadataManager.streamsRegexRefreshKey(groupId)));
+        MockCoordinatorExecutor.ExecutorResult<CoordinatorRecord> executorResult =
+            context.processTask(GroupMetadataManager.streamsRegexRefreshKey(groupId));
+
+        assertTrue(executorResult.result().records().stream()
+            .noneMatch(r -> r.key() instanceof StreamsGroupResolvedRegexKey));
+        assertEquals(epochAfterFirstResolution, group.groupEpoch());
+        // The refresh counts as the last one, so the next heartbeat does not resolve again.
+        context.streamsGroupHeartbeat(
+            new StreamsGroupHeartbeatRequestData()
+                .setGroupId(groupId)
+                .setMemberId(memberId)
+                .setMemberEpoch(result.response().data().memberEpoch()));
+        assertFalse(context.executor.isScheduled(GroupMetadataManager.streamsRegexRefreshKey(groupId)));
+    }
+
+    @Test
     public void testStreamsGroupResolvedSourceTopicsAreReportedWithTheMemberEpoch() {
         String groupId = "fooup";
         String memberId = Uuid.randomUuid().toString();
@@ -28608,9 +28666,11 @@ public class GroupMetadataManagerTest {
                 .setMemberEpoch(result.response().data().memberEpoch()));
         StreamsGroupHeartbeatResponseData data = result.response().data();
         assertNotNull(data.resolvedSourceTopics());
-        assertEquals(1, data.resolvedSourceTopics().size());
-        assertEquals(subtopology1, data.resolvedSourceTopics().get(0).subtopologyId());
-        assertEquals(Set.of(foo1Id, foo2Id), new HashSet<>(data.resolvedSourceTopics().get(0).topicIds()));
+        assertEquals(
+            Map.of(foo1Id, 2, foo2Id, 3),
+            data.resolvedSourceTopics().stream().collect(Collectors.toMap(
+                StreamsGroupHeartbeatResponseData.ResolvedSourceTopic::topicId,
+                StreamsGroupHeartbeatResponseData.ResolvedSourceTopic::partitionCount)));
 
         // As long as the epoch of the member does not change and it does not report its tasks, they are not sent again.
         result = context.streamsGroupHeartbeat(

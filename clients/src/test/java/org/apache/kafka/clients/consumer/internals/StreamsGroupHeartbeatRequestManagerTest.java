@@ -3057,9 +3057,9 @@ class StreamsGroupHeartbeatRequestManagerTest {
                 .setMemberEpoch(MEMBER_EPOCH)
                 .setHeartbeatIntervalMs((int) RECEIVED_HEARTBEAT_INTERVAL_MS)
                 .setResolvedSourceTopics(List.of(
-                    new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
-                        .setSubtopologyId("0")
-                        .setTopicIds(List.of(TOPIC_A_ID))
+                    new StreamsGroupHeartbeatResponseData.ResolvedSourceTopic()
+                        .setTopicId(TOPIC_A_ID)
+                        .setPartitionCount(3)
                 ));
             completeSuccessfulHeartbeat(heartbeatRequestManager, new ClientResponse(
                 new RequestHeader(ApiKeys.STREAMS_GROUP_HEARTBEAT, (short) 2, "", 1),
@@ -3067,7 +3067,7 @@ class StreamsGroupHeartbeatRequestManagerTest {
                 new StreamsGroupHeartbeatResponse(responseData)));
 
             final StreamsRebalanceData.ResolvedSourceTopics expected = new StreamsRebalanceData.ResolvedSourceTopics(
-                Map.of("0", Set.of(TOPIC_A_ID)));
+                Map.of(TOPIC_A_ID, 3));
             assertEquals(expected, seenByMembershipManager.get());
         }
     }
@@ -3076,7 +3076,7 @@ class StreamsGroupHeartbeatRequestManagerTest {
     public void testResolvedSourceTopicsKeptWhenResponseCarriesNoTopics() {
         final StreamsRebalanceData regexData = regexRebalanceData();
         final StreamsRebalanceData.ResolvedSourceTopics resolved =
-            new StreamsRebalanceData.ResolvedSourceTopics(Map.of("0", Set.of(TOPIC_A_ID)));
+            new StreamsRebalanceData.ResolvedSourceTopics(Map.of(TOPIC_A_ID, 3));
         regexData.setResolvedSourceTopics(resolved);
         try (
             final MockedConstruction<HeartbeatRequestState> ignored = mockConstruction(

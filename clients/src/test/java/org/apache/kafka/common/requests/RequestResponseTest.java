@@ -4135,9 +4135,9 @@ public class RequestResponseTest {
             data.setTopologyDescriptionRequired(true);
         }
         if (version >= 2) {
-            data.setResolvedSourceTopics(List.of(new StreamsGroupHeartbeatResponseData.SubtopologySourceTopics()
-                .setSubtopologyId("0")
-                .setTopicIds(List.of(Uuid.randomUuid()))));
+            data.setResolvedSourceTopics(List.of(new StreamsGroupHeartbeatResponseData.ResolvedSourceTopic()
+                .setTopicId(Uuid.randomUuid())
+                .setPartitionCount(3)));
         }
         return new StreamsGroupHeartbeatResponse(data);
     }

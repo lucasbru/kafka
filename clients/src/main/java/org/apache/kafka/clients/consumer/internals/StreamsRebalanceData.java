@@ -24,19 +24,23 @@ import org.apache.kafka.common.message.StreamsGroupTopologyDescriptionUpdateRequ
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * This class holds the data that is needed to participate in the Streams rebalance protocol.
@@ -395,6 +399,11 @@ public class StreamsRebalanceData {
 
     private final AtomicReference<Map<String, Map<String, Integer>>> sourceTopicsWithPartitionCounts = new AtomicReference<>(Map.of());
 
+    private final AtomicReference<Function<String, Predicate<String>>> sourceTopicRegexCompiler =
+        new AtomicReference<>(regex -> Pattern.compile(regex).asMatchPredicate());
+
+    private final Map<String, Predicate<String>> compiledSourceTopicRegexes = new ConcurrentHashMap<>();
+
     private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
 
     private final AtomicReference<List<StreamsGroupHeartbeatResponseData.Status>> statuses = new AtomicReference<>(List.of());
@@ -470,10 +479,10 @@ public class StreamsRebalanceData {
     }
 
     /**
-     * The source topics of a subtopology with their partition counts, as found in the metadata of the consumer when
-     * the member last started to reconcile its assignment. Topics that the subtopology names have the count
-     * {@code -1}, because they are assumed to have the partitions of every task. Topics that the regular expressions
-     * of the subtopology resolved to have the number of partitions that they had in the metadata.
+     * The source topics of a subtopology with their partition counts, as of the assignment that the member last
+     * started to reconcile. Topics that the subtopology names have the count {@code -1}, because they are assumed to
+     * have the partitions of every task. Topics that the regular expressions of the subtopology resolved to have the
+     * partition count that the group coordinator sent.
      */
     public Map<String, Integer> sourceTopicsWithPartitionCounts(final String subtopologyId) {
         final Map<String, Integer> resolved = sourceTopicsWithPartitionCounts.get().get(subtopologyId);
@@ -495,31 +504,49 @@ public class StreamsRebalanceData {
     }
 
     /**
-     * The topics that the regular expressions of the subtopologies resolved to, as the group coordinator sent them.
-     * The topics are identified by ID, the member looks up their names and partition counts in its own metadata.
+     * The subtopologies whose regular expressions match the topic. The topic is a source topic of a subtopology only
+     * if exactly one subtopology matches it.
+     */
+    public Set<String> subtopologiesMatchingSourceTopicRegexes(final String topic) {
+        final Set<String> matching = new TreeSet<>();
+        subtopologies.forEach((subtopologyId, subtopology) -> {
+            for (final String regex : subtopology.sourceTopicRegexes()) {
+                if (compiledSourceTopicRegexes.computeIfAbsent(regex, sourceTopicRegexCompiler.get()).test(topic)) {
+                    matching.add(subtopologyId);
+                    return;
+                }
+            }
+        });
+        return matching;
+    }
+
+    /**
+     * Sets how the regular expressions of the subtopologies are compiled into predicates on topic names. The default
+     * compiles them with {@link java.util.regex.Pattern} and matches the whole topic name.
+     */
+    public void setSourceTopicRegexCompiler(final Function<String, Predicate<String>> compiler) {
+        sourceTopicRegexCompiler.set(Objects.requireNonNull(compiler));
+        compiledSourceTopicRegexes.clear();
+    }
+
+    /**
+     * The topics that the regular expressions of the subtopologies resolved to, as the group coordinator sent them,
+     * with their partition counts. The topics are identified by ID; the member looks up their names in its own
+     * metadata and matches the names against the regular expressions to find the subtopology of each topic.
      */
     public static class ResolvedSourceTopics {
 
         public static final ResolvedSourceTopics NONE = new ResolvedSourceTopics(Map.of());
 
-        private final Map<String, Set<Uuid>> topicIdsBySubtopology;
+        private final Map<Uuid, Integer> partitionCountsByTopicId;
 
-        public ResolvedSourceTopics(final Map<String, Set<Uuid>> topicIdsBySubtopology) {
-            final Map<String, Set<Uuid>> copy = new TreeMap<>();
-            topicIdsBySubtopology.forEach((id, topics) -> copy.put(id, Set.copyOf(topics)));
-            this.topicIdsBySubtopology = Collections.unmodifiableMap(copy);
+        public ResolvedSourceTopics(final Map<Uuid, Integer> partitionCountsByTopicId) {
+            this.partitionCountsByTopicId = Map.copyOf(partitionCountsByTopicId);
         }
 
-        /** Subtopology ID to the IDs of the topics that its regular expressions resolved to. */
-        public Map<String, Set<Uuid>> topicIdsBySubtopology() {
-            return topicIdsBySubtopology;
-        }
-
-        /** The IDs of all topics that the regular expressions of any subtopology resolved to. */
-        public Set<Uuid> allTopicIds() {
-            final Set<Uuid> ids = new HashSet<>();
-            topicIdsBySubtopology.values().forEach(ids::addAll);
-            return ids;
+        /** Topic ID to the number of partitions of the topic. */
+        public Map<Uuid, Integer> partitionCountsByTopicId() {
+            return partitionCountsByTopicId;
         }
 
         @Override
@@ -531,17 +558,17 @@ public class StreamsRebalanceData {
                 return false;
             }
             final ResolvedSourceTopics that = (ResolvedSourceTopics) o;
-            return topicIdsBySubtopology.equals(that.topicIdsBySubtopology);
+            return partitionCountsByTopicId.equals(that.partitionCountsByTopicId);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(topicIdsBySubtopology);
+            return Objects.hash(partitionCountsByTopicId);
         }
 
         @Override
         public String toString() {
-            return "ResolvedSourceTopics{topicIdsBySubtopology=" + topicIdsBySubtopology + '}';
+            return "ResolvedSourceTopics{partitionCountsByTopicId=" + new TreeMap<>(partitionCountsByTopicId) + '}';
         }
     }
 

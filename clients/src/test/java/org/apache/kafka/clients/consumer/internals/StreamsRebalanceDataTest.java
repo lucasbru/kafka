@@ -310,6 +310,32 @@ public class StreamsRebalanceDataTest {
     }
 
     @Test
+    public void shouldMatchTopicAgainstRegularExpressionsOfSubtopologies() {
+        final StreamsRebalanceData streamsRebalanceData = new StreamsRebalanceData(
+            UUID.randomUUID(),
+            Optional.empty(),
+            Optional.empty(),
+            Map.of(
+                "0", new StreamsRebalanceData.Subtopology(Set.of("explicit"), Set.of("orders-.*"), Set.of(), Map.of(), Map.of(), List.of()),
+                "1", new StreamsRebalanceData.Subtopology(Set.of(), Set.of(".*-eu", "payments"), Set.of(), Map.of(), Map.of(), List.of()),
+                "2", new StreamsRebalanceData.Subtopology(Set.of("orders-us"), Set.of(), Map.of(), Map.of(), List.of())
+            ),
+            Map.of(),
+            Map::of,
+            Map::of
+        );
+
+        assertEquals(Set.of("0"), streamsRebalanceData.subtopologiesMatchingSourceTopicRegexes("orders-us"));
+        assertEquals(Set.of("0", "1"), streamsRebalanceData.subtopologiesMatchingSourceTopicRegexes("orders-eu"));
+        assertEquals(Set.of("1"), streamsRebalanceData.subtopologiesMatchingSourceTopicRegexes("payments"));
+        assertEquals(Set.of(), streamsRebalanceData.subtopologiesMatchingSourceTopicRegexes("payments-us"));
+        assertEquals(Set.of(), streamsRebalanceData.subtopologiesMatchingSourceTopicRegexes("explicit"));
+
+        streamsRebalanceData.setSourceTopicRegexCompiler(regex -> topic -> topic.equals("payments-us"));
+        assertEquals(Set.of("0", "1"), streamsRebalanceData.subtopologiesMatchingSourceTopicRegexes("payments-us"));
+    }
+
+    @Test
     public void subtopologyShouldNotBeModifiable() {
         final StreamsRebalanceData.Subtopology subtopology = new StreamsRebalanceData.Subtopology(
             Set.of("sourceTopic1"),
